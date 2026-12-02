@@ -1,0 +1,31 @@
+# dependencias
+node_modules/
+.pnp
+.pnp.js
+
+# entorno
+.env
+.env.local
+.env*.local
+!.env.example
+
+# Next.js
+frontend/.next/
+frontend/out/
+frontend/.vercel/
+next-env.d.ts
+
+# Prisma
+backend/generated/
+
+# builds y logs
+dist/
+build/
+*.log
+npm-debug.log*
+
+# sistema / editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json

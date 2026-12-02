@@ -1,0 +1,61 @@
+{
+  "expo": {
+    "name": "Mi Agenda",
+    "slug": "mi-agenda",
+    "scheme": "miagenda",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#f7f9fb",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "local.edu.neuquen.miagenda",
+      "config": {
+        "usesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "local.edu.neuquen.miagenda",
+      "adaptiveIcon": {
+        "backgroundColor": "#1c4b8f",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-notifications",
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": true
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#1c4b8f",
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 180
+        }
+      ]
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "ce0f1d2f-ac14-4b7c-b5b5-6b4135a51cb2"
+      }
+    },
+    "owner": "cocacota"
+  }
+}

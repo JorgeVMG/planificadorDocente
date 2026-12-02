@@ -1,0 +1,2587 @@
+diff --git a/backend/package.json b/backend/package.json
+index f4fe7cc..6768ef1 100644
+--- a/backend/package.json
++++ b/backend/package.json
+@@ -7,7 +7,8 @@
+   "scripts": {
+     "dev": "nodemon src/server.js",
+     "start": "node src/server.js",
+-    "postinstall": "prisma generate"
++    "postinstall": "prisma generate",
++    "test": "node --test"
+   },
+   "keywords": [],
+   "author": "",
+diff --git a/backend/prisma/schema.prisma b/backend/prisma/schema.prisma
+index 74336d7..62bc16e 100644
+--- a/backend/prisma/schema.prisma
++++ b/backend/prisma/schema.prisma
+@@ -310,10 +310,12 @@ model notificaciones {
+   id             Int                 @id @default(autoincrement())
+   usuario_id     Int
+   tipo           notificaciones_tipo
++  importancia    notificaciones_importancia @default(normal)
+   publicacion_id Int?
+   actividad_id   Int?
+   titulo         String              @db.VarChar(150)
+   mensaje        String?             @db.Text
++  enlace         String?             @db.VarChar(255)
+   leido          Boolean             @default(false)
+   enviado        Boolean             @default(false)
+   fecha_creacion DateTime            @default(now()) @db.DateTime(0)
+@@ -349,7 +351,7 @@ model preferencias_notificacion {
+   notif_cambios_temas Boolean  @default(true)
+   notif_foro          Boolean  @default(true)
+   notif_avisos        Boolean  @default(true)
+-  notif_email         Boolean  @default(false)
++  notif_email         Boolean  @default(true)
+   usuarios            usuarios @relation(fields: [usuario_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_pref_usuario")
+ }
+ 
+@@ -507,6 +509,18 @@ enum notificaciones_tipo {
+   cambio_tema
+   sistema
+   recordatorio
++  solicitud
++  invitacion
++  ausencia
++  evaluacion
++  planificacion
++  tema
++  mural
++}
++
++enum notificaciones_importancia {
++  alta
++  normal
+ }
+ 
+ enum dispositivos_push_plataforma {
+diff --git a/backend/src/app.js b/backend/src/app.js
+index 0fb3494..3244f45 100644
+--- a/backend/src/app.js
++++ b/backend/src/app.js
+@@ -21,7 +21,8 @@ import evaluacionesRouter from "./modules/docente/evaluaciones.routes.js";
+ import asistenteRouter from "./modules/docente/asistente.routes.js";
+ import documentosRouter from "./modules/docente/documentos.routes.js";
+ import coincidenciasRouter from "./modules/docente/coincidencias.routes.js";
+-import notificacionesRouter from "./modules/docente/notificaciones.routes.js";
++import notificacionesRouter from "./modules/docente/notificaciones.routes.js";
++import notificacionesGeneralRouter from "./modules/notificaciones/notificaciones.routes.js";
+ import muralPublicoRouter from "./modules/publico/mural.routes.js";
+ import ausenciasRouter from "./modules/docente/ausencias.routes.js";
+ import avisosRouter from "./modules/avisos/avisos.routes.js";
+@@ -85,7 +86,8 @@ app.use("/api/v1/institucion", institucionRouter); // solo instituciones habilit
+ app.use("/api/v1/docente", coincidenciasRouter); // aviso de exámenes el mismo día en el curso (sugerencia de fechas)
+ app.use("/api/v1/docente", documentosRouter); // PDF de planilla, planificación y datos personales (requisito 100%)
+ app.use("/api/v1/docente/perfil", perfilRouter);
+-app.use("/api/v1/docente/notificaciones", notificacionesRouter); // campanita y preferencias (requisito 75%)
++app.use("/api/v1/notificaciones", notificacionesGeneralRouter); // campanita en vivo (SSE), bandeja y preferencias: docente e institución
++app.use("/api/v1/docente/notificaciones", notificacionesRouter); // del docente: la usa la app móvil (requisito 75%)
+ app.use("/api/v1/docente/ausencias", ausenciasRouter); // ausencias del docente (requisito 50%)
+ app.use("/api/v1/docente/cursadas", planillaRouter); // alumnos, asistencia, notas y planilla completa de una materia (requisito 50%)
+ app.use("/api/v1/docente/cursadas", planificacionRouter); // encabezado de la planificación anual (requisito 50%)
+diff --git a/backend/src/modules/avisos/avisos.service.js b/backend/src/modules/avisos/avisos.service.js
+index 233e6f9..8b800fe 100644
+--- a/backend/src/modules/avisos/avisos.service.js
++++ b/backend/src/modules/avisos/avisos.service.js
+@@ -22,6 +22,8 @@
+  */
+ 
+ import { prisma } from "../../config/prisma.js";
++import { notificar } from "../notificaciones/notificar.js";
++import { usuarioDeInstitucion } from "../notificaciones/destinatarios.js";
+ import { finDelDiaArgentina, diaEnArgentina, hoyArgentina } from "../../utils/fechas.js";
+ 
+ export class ErrorDeAviso extends Error {
+@@ -179,9 +181,37 @@ export async function crearAviso(usuario, datos) {
+       })
+     )
+   );
++
++  // Novedad menor para la institución (va al resumen diario) cuando publica un docente.
++  if (usuario.tipo === "profesor") await avisarAvisoDeDocente(usuario, datos, porInstitucion);
+   return creados;
+ }
+ 
++/** "Ana Gómez publicó un aviso en el mural de 3° B: …" a cada institución involucrada. */
++async function avisarAvisoDeDocente(usuario, datos, porInstitucion) {
++  try {
++    const profesor = await prisma.profesores.findUnique({
++      where: { usuario_id: usuario.id },
++      select: { nombre: true, apellido: true },
++    });
++    const docente = profesor ? `${profesor.nombre} ${profesor.apellido}` : "Un docente";
++    for (const [institucionId, aulas] of Object.entries(porInstitucion)) {
++      const cursos = aulas.map((a) => a.nombre).join(", ");
++      await notificar({
++        usuarios: [await usuarioDeInstitucion(Number(institucionId))],
++        actorId: usuario.id,
++        tipo: "mural",
++        importancia: "normal",
++        titulo: `${docente} publicó un aviso en el mural de ${cursos}: "${datos.titulo}"`,
++        mensaje: datos.contenido,
++        enlace: "/institucion/avisos",
++      });
++    }
++  } catch (error) {
++    console.error("[avisos] no se pudo avisar a la institución:", error.message);
++  }
++}
++
+ /** Busca un aviso del usuario (si no es suyo, para él "no existe"). */
+ async function avisoPropio(usuario, avisoId) {
+   const aviso = await prisma.publicaciones.findFirst({
+diff --git a/backend/src/modules/docente/actividades.service.js b/backend/src/modules/docente/actividades.service.js
+index 780a074..3faa104 100644
+--- a/backend/src/modules/docente/actividades.service.js
++++ b/backend/src/modules/docente/actividades.service.js
+@@ -1,6 +1,10 @@
+ import { unlink } from "node:fs/promises";
+ import path from "node:path";
+ import { prisma } from "../../config/prisma.js";
++import { idDeProfesor } from "./acceso.js";
++import { fechaATexto } from "../../utils/fechas.js";
++import { avisarAInstitucion } from "../notificaciones/avisar.js";
++import { cambioDeFecha } from "../notificaciones/reglas.js";
+ 
+ export class ErrorDeActividad extends Error {
+     constructor(mensaje, status = 400) {
+@@ -32,6 +36,47 @@ async function comprobarAccesoCursada(usuarioId, cursadaId) {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// AVISOS A LA INSTITUCIÓN (docs/superpowers/specs/2026-11-17-notificaciones-design.md)
++//   examen o TP creado, movido de fecha o borrado → importante (mail al momento)
++//   tema creado o movido de fecha                → menor (resumen diario)
++// Las variantes de IA (con actividad de referencia) no avisan: son versiones
++// del mismo examen. Editar sin cambiar la fecha tampoco avisa.
++// ---------------------------------------------------------------------------
++
++const NOMBRE_ACTIVIDAD = { examen: "el examen", trabajo_practico: "la entrega de TP", tema: "el tema" };
++
++const fechaEnTexto = (fecha) => (fecha instanceof Date ? fechaATexto(fecha) : fecha ? String(fecha).slice(0, 10) : null);
++const fechaCorta = (texto) => (texto ? texto.split("-").reverse().slice(0, 2).join("/") : null);
++
++async function avisarActividad(usuarioId, actividad, accion) {
++  if (actividad.actividadReferenciaId != null) return;
++  const esEvaluacion = actividad.tipo !== "tema";
++  if (accion === "borrada" && !esEvaluacion) return;
++
++  const que = `${NOMBRE_ACTIVIDAD[actividad.tipo] ?? "la actividad"} "${actividad.titulo}"`;
++  const fecha = fechaCorta(fechaEnTexto(actividad.fecha));
++  const textos = {
++    creada: ({ docente, materia }) => `${docente} cargó ${que} en ${materia}${fecha ? ` para el ${fecha}` : ""}`,
++    movida: ({ docente, materia }) => `${docente} movió ${que} de ${materia} ${fecha ? `al ${fecha}` : "(sin fecha)"}`,
++    borrada: ({ docente, materia }) => `${docente} borró ${que} de ${materia}`,
++  };
++
++  try {
++    await avisarAInstitucion({
++      cursadaId: Number(actividad.cursadaId),
++      profesorId: await idDeProfesor(usuarioId),
++      actorId: usuarioId,
++      tipo: esEvaluacion ? "evaluacion" : "tema",
++      importancia: esEvaluacion ? "alta" : "normal",
++      titulo: textos[accion],
++      enlace: "/institucion/cursos",
++    });
++  } catch (error) {
++    console.error("[actividades] no se pudo avisar a la institución:", error.message);
++  }
++}
++
+ // Crea una actividad dentro de una cursada.
+ export async function crearActividad(
+     usuarioId,
+@@ -93,13 +138,15 @@ export async function crearActividad(
+         return Number(resultado[0].id);
+     });
+ 
+-    return obtenerActividad(usuarioId, idActividad);
++    const actividad = await obtenerActividad(usuarioId, idActividad);
++    await avisarActividad(usuarioId, actividad, "creada");
++    return actividad;
+ }
+ 
+ // Edita los datos de una actividad (PUT /docente/actividades/:id).
+ // obtenerActividad comprueba antes que sea de una materia del docente.
+ export async function actualizarActividad(usuarioId, actividadId, datos) {
+-  await obtenerActividad(usuarioId, actividadId);
++  const anterior = await obtenerActividad(usuarioId, actividadId);
+ 
+   await prisma.$executeRaw`
+     UPDATE actividades
+@@ -114,7 +161,11 @@ export async function actualizarActividad(usuarioId, actividadId, datos) {
+     WHERE id = ${actividadId}
+   `;
+ 
+-  return obtenerActividad(usuarioId, actividadId);
++  const actividad = await obtenerActividad(usuarioId, actividadId);
++  if (cambioDeFecha(fechaEnTexto(anterior.fecha), fechaEnTexto(actividad.fecha))) {
++    await avisarActividad(usuarioId, actividad, "movida");
++  }
++  return actividad;
+ }
+ 
+ // Obtiene una actividad comprobando los permisos.
+@@ -186,8 +237,8 @@ export async function listarActividades(usuarioId, cursadaId) {
+  * Comprueba que el docente tenga acceso antes de borrar.
+  */
+ export async function eliminarActividad(usuarioId, actividadId) {
+-  // Comprueba que la actividad pertenezca al docente.
+-  await obtenerActividad(usuarioId, actividadId);
++  // Comprueba que la actividad pertenezca al docente (y guarda sus datos para el aviso).
++  const borrada = await obtenerActividad(usuarioId, actividadId);
+ 
+   // No permitimos eliminar una actividad que otras actividades
+   // estén utilizando como referencia.
+@@ -257,6 +308,8 @@ export async function eliminarActividad(usuarioId, actividadId) {
+     `;
+   });
+ 
++  await avisarActividad(usuarioId, borrada, "borrada");
++
+   // Elimina los archivos físicos después de confirmar la transacción.
+   let archivosPendientes = 0;
+ 
+diff --git a/backend/src/modules/docente/ausencias.service.js b/backend/src/modules/docente/ausencias.service.js
+index ff035f1..5c15395 100644
+--- a/backend/src/modules/docente/ausencias.service.js
++++ b/backend/src/modules/docente/ausencias.service.js
+@@ -14,6 +14,7 @@
+  * requisito): la institución no ve esta tabla.
+  */
+ 
++import { avisarAInstitucion } from "../notificaciones/avisar.js";
+ import { prisma } from "../../config/prisma.js";
+ import { cursadaDelDocente, idDeProfesor, ErrorDelAula } from "./acceso.js";
+ import { textoAFecha, fechaATexto, finDelDiaArgentina } from "../../utils/fechas.js";
+@@ -131,6 +132,19 @@ export async function registrarAusencia(usuarioId, datos) {
+     });
+   });
+ 
++  // Aviso importante a la institución. Sin motivo ni detalle (pueden ser
++  // personales): la escuela ve el día, la materia y lo que queda pendiente.
++  await avisarAInstitucion({
++    cursadaId: cursada.id,
++    profesorId,
++    actorId: usuarioId,
++    tipo: "ausencia",
++    importancia: "alta",
++    titulo: ({ docente, materia }) => `${docente} no da clase de ${materia} el ${fechaLegible(datos.fecha)}`,
++    mensaje: datos.contenidosPendientes ? `Contenidos pendientes: ${datos.contenidosPendientes}` : null,
++    enlace: "/institucion/docentes",
++  });
++
+   return aForma(ausencia);
+ }
+ 
+@@ -139,7 +153,7 @@ async function ausenciaPropia(usuarioId, ausenciaId) {
+   const profesorId = await idDeProfesor(usuarioId);
+   const ausencia = await prisma.ausencias_docente.findFirst({
+     where: { id: ausenciaId, profesor_id: profesorId },
+-    select: { id: true, publicacion_id: true },
++    select: { id: true, publicacion_id: true, profesor_id: true, cursada_id: true, fecha: true, recuperada: true },
+   });
+   if (!ausencia) throw new ErrorDelAula("La ausencia no existe", { status: 404 });
+   return ausencia;
+@@ -149,6 +163,20 @@ async function ausenciaPropia(usuarioId, ausenciaId) {
+ export async function marcarRecuperada(usuarioId, ausenciaId, recuperada) {
+   const ausencia = await ausenciaPropia(usuarioId, ausenciaId);
+   await prisma.ausencias_docente.update({ where: { id: ausencia.id }, data: { recuperada } });
++
++  // Novedad menor (va al resumen diario): solo cuando pasa a recuperada.
++  if (recuperada && !ausencia.recuperada) {
++    await avisarAInstitucion({
++      cursadaId: ausencia.cursada_id,
++      profesorId: ausencia.profesor_id,
++      actorId: usuarioId,
++      tipo: "ausencia",
++      importancia: "normal",
++      titulo: ({ docente, materia }) =>
++        `${docente} recuperó los contenidos de ${materia} del ${fechaLegible(fechaATexto(ausencia.fecha))}`,
++      enlace: "/institucion/docentes",
++    });
++  }
+ }
+ 
+ /**
+diff --git a/backend/src/modules/docente/docente.service.js b/backend/src/modules/docente/docente.service.js
+index 6340cfe..161f57c 100644
+--- a/backend/src/modules/docente/docente.service.js
++++ b/backend/src/modules/docente/docente.service.js
+@@ -23,6 +23,7 @@
+  * perfil del profesor a partir del usuario.
+  */
+ 
++import { avisarAInstitucion } from "../notificaciones/avisar.js";
+ import { prisma } from "../../config/prisma.js";
+ import { confirmarAsignacion } from "../institucion/solicitudes.service.js";
+ import { choqueAlAsignar, cuandoEsElChoque } from "../../utils/choques.js";
+@@ -185,6 +186,17 @@ async function pedirCursada(profesorId, cursada, mensaje) {
+       respondida_por: null,
+     },
+   });
++
++  // Aviso importante a la institución: tiene que aceptar o rechazar el pedido.
++  await avisarAInstitucion({
++    cursadaId: cursada.id,
++    profesorId,
++    tipo: "solicitud",
++    importancia: "alta",
++    titulo: ({ docente, materia }) => `${docente} pidió entrar a ${materia}`,
++    mensaje: mensaje ? `Mensaje del docente: ${mensaje}` : null,
++    enlace: "/institucion/solicitudes",
++  });
+   return { ...aFormaCursada(cursada), situacion: "pendiente" };
+ }
+ 
+@@ -372,8 +384,10 @@ async function propuestaPendiente(cliente, profesorId, solicitudId) {
+ /** POST /docente/propuestas/:id/aceptar — queda como titular de la materia. */
+ export async function aceptarPropuesta(usuarioId, solicitudId) {
+   const profesorId = await idDeProfesor(usuarioId);
+-  return prisma.$transaction(async (tx) => {
++  let cursadaId = null;
++  const resultado = await prisma.$transaction(async (tx) => {
+     const solicitud = await propuestaPendiente(tx, profesorId, solicitudId);
++    cursadaId = solicitud.cursada_id;
+ 
+     // Los horarios de la materia no pueden pisarse con otra clase suya. (Acá sí
+     // se nombra la otra materia y la escuela: son datos del propio docente.)
+@@ -394,6 +408,18 @@ export async function aceptarPropuesta(usuarioId, solicitudId) {
+     if (!resultado) throw new ErrorDeDocente("Esta materia ya tiene un docente asignado");
+     return resultado;
+   });
++
++  // Recién con la asignación confirmada (fuera de la transacción).
++  await avisarAInstitucion({
++    cursadaId,
++    profesorId,
++    actorId: usuarioId,
++    tipo: "invitacion",
++    importancia: "alta",
++    titulo: ({ docente, materia }) => `${docente} aceptó la invitación a ${materia}`,
++    enlace: "/institucion/solicitudes",
++  });
++  return resultado;
+ }
+ 
+ /** POST /docente/propuestas/:id/rechazar */
+@@ -407,6 +433,16 @@ export async function rechazarPropuesta(usuarioId, solicitudId) {
+     data: { estado: "rechazada", fecha_respuesta: new Date(), respondida_por: usuarioId },
+   });
+   if (count === 0) throw new ErrorDeDocente("Esta invitación ya fue respondida");
++
++  await avisarAInstitucion({
++    cursadaId: solicitud.cursada_id,
++    profesorId,
++    actorId: usuarioId,
++    tipo: "invitacion",
++    importancia: "alta",
++    titulo: ({ docente, materia }) => `${docente} rechazó la invitación a ${materia}`,
++    enlace: "/institucion/solicitudes",
++  });
+ }
+ 
+ /** GET /docente/cursadas — las materias que el docente dicta. */
+diff --git a/backend/src/modules/docente/notificaciones.routes.js b/backend/src/modules/docente/notificaciones.routes.js
+index 642a844..b353f19 100644
+--- a/backend/src/modules/docente/notificaciones.routes.js
++++ b/backend/src/modules/docente/notificaciones.routes.js
+@@ -1,5 +1,6 @@
+ /**
+  * RUTAS DE NOTIFICACIONES DEL DOCENTE — se montan en /api/v1/docente/notificaciones
++ * (las usa la app móvil; la web usa /api/v1/notificaciones, común con la institución)
+  * -----------------------------------------------------------------------------
+  *   GET   /                 → { noLeidas, notificaciones } (las últimas 50)
+  *   GET   /conteo           → { noLeidas } (para la campanita)
+@@ -37,7 +38,7 @@ function responderError(res, error) {
+ }
+ 
+ router.get("/", async (req, res) => {
+-  return res.json({ ok: true, ...(await listarNotificaciones(req.usuario.id)) });
++  return res.json({ ok: true, ...(await listarNotificaciones(req.usuario)) });
+ });
+ 
+ router.get("/conteo", async (req, res) => {
+@@ -45,11 +46,11 @@ router.get("/conteo", async (req, res) => {
+ });
+ 
+ router.post("/leer-todas", async (req, res) => {
+-  return res.json({ ok: true, marcadas: await marcarTodasLeidas(req.usuario.id) });
++  return res.json({ ok: true, marcadas: await marcarTodasLeidas(req.usuario) });
+ });
+ 
+ router.get("/preferencias", async (req, res) => {
+-  return res.json({ ok: true, preferencias: await verPreferencias(req.usuario.id) });
++  return res.json({ ok: true, preferencias: await verPreferencias(req.usuario) });
+ });
+ 
+ router.put("/preferencias", async (req, res) => {
+@@ -62,7 +63,7 @@ router.put("/preferencias", async (req, res) => {
+     });
+   }
+   try {
+-    return res.json({ ok: true, ...(await guardarPreferencias(req.usuario.id, datos.data)) });
++    return res.json({ ok: true, ...(await guardarPreferencias(req.usuario, datos.data)) });
+   } catch (error) {
+     return responderError(res, error);
+   }
+@@ -72,7 +73,7 @@ router.patch("/:id/leida", async (req, res) => {
+   const id = esquemaId.safeParse(req.params.id);
+   if (!id.success) return res.status(404).json({ ok: false, error: "No existe" });
+   try {
+-    await marcarLeida(req.usuario.id, id.data);
++    await marcarLeida(req.usuario, id.data);
+     return res.json({ ok: true });
+   } catch (error) {
+     return responderError(res, error);
+diff --git a/backend/src/modules/docente/notificaciones.service.js b/backend/src/modules/docente/notificaciones.service.js
+index 26f2f40..db6c158 100644
+--- a/backend/src/modules/docente/notificaciones.service.js
++++ b/backend/src/modules/docente/notificaciones.service.js
+@@ -1,111 +1,17 @@
+ /**
+- * SERVICIO: NOTIFICACIONES DEL DOCENTE (campanita) Y SUS PREFERENCIAS
++ * SERVICIO: NOTIFICACIONES DEL DOCENTE (fachada)
+  * -----------------------------------------------------------------------------
+- * Las notificaciones las crea recordatorios.service.js. Acá el docente las lee,
+- * las marca como leídas y elige con cuánta anticipación quiere los avisos.
++ * La bandeja ahora es común a docentes e instituciones y vive en
++ * modules/notificaciones/bandeja.service.js. Este archivo se mantiene para
++ * quien todavía lo importe; las rutas /api/v1/docente/notificaciones (las usa
++ * la app móvil) siguen funcionando igual.
+  */
+ 
+-import { prisma } from "../../config/prisma.js";
+-import { ErrorDelAula } from "./acceso.js";
+-import { correoDisponible } from "../../utils/correo.js";
+-import { generarRecordatorios, PREFERENCIAS_POR_DEFECTO } from "./recordatorios.service.js";
+-import { fechaATexto } from "../../utils/fechas.js";
+-
+-const LIMITE = 50;
+-
+-/** GET /docente/notificaciones → las últimas 50 y cuántas no leyó. */
+-export async function listarNotificaciones(usuarioId) {
+-  const [noLeidas, filas] = await Promise.all([
+-    prisma.notificaciones.count({ where: { usuario_id: usuarioId, leido: false } }),
+-    prisma.notificaciones.findMany({
+-      where: { usuario_id: usuarioId },
+-      orderBy: [{ leido: "asc" }, { fecha_creacion: "desc" }, { id: "desc" }],
+-      take: LIMITE,
+-      select: {
+-        id: true,
+-        tipo: true,
+-        titulo: true,
+-        mensaje: true,
+-        leido: true,
+-        fecha_creacion: true,
+-        actividades: { select: { id: true, tipo: true, fecha: true, cursada_id: true } },
+-      },
+-    }),
+-  ]);
+-
+-  return {
+-    noLeidas,
+-    notificaciones: filas.map((n) => ({
+-      id: n.id,
+-      tipo: n.tipo,
+-      titulo: n.titulo,
+-      mensaje: n.mensaje,
+-      leido: n.leido,
+-      fecha: n.fecha_creacion.toISOString(),
+-      actividad: n.actividades
+-        ? { id: n.actividades.id, tipo: n.actividades.tipo, fecha: fechaATexto(n.actividades.fecha), cursadaId: n.actividades.cursada_id }
+-        : null,
+-    })),
+-  };
+-}
+-
+-/** GET /docente/notificaciones/conteo → solo el número, para la campanita (consulta liviana). */
+-export async function contarNoLeidas(usuarioId) {
+-  return prisma.notificaciones.count({ where: { usuario_id: usuarioId, leido: false } });
+-}
+-
+-/** PATCH /docente/notificaciones/:id/leida — solo las propias (si no es suya: 404). */
+-export async function marcarLeida(usuarioId, notificacionId) {
+-  const { count } = await prisma.notificaciones.updateMany({
+-    where: { id: notificacionId, usuario_id: usuarioId },
+-    data: { leido: true },
+-  });
+-  if (count === 0) throw new ErrorDelAula("La notificación no existe", { status: 404 });
+-}
+-
+-/** POST /docente/notificaciones/leer-todas */
+-export async function marcarTodasLeidas(usuarioId) {
+-  const { count } = await prisma.notificaciones.updateMany({
+-    where: { usuario_id: usuarioId, leido: false },
+-    data: { leido: true },
+-  });
+-  return count;
+-}
+-
+-const aFormaPreferencias = (fila) => ({
+-  anticipacionDias: fila.anticipacion_dias,
+-  temas: fila.notif_cambios_temas,
+-  examenes: fila.notif_examenes,
+-  email: fila.notif_email,
+-  emailDisponible: correoDisponible(), // si el servidor no tiene SMTP, el email no se puede activar
+-});
+-
+-/** GET /docente/notificaciones/preferencias (si nunca las guardó: las de fábrica). */
+-export async function verPreferencias(usuarioId) {
+-  const fila = await prisma.preferencias_notificacion.findUnique({ where: { usuario_id: usuarioId } });
+-  return aFormaPreferencias(fila ?? PREFERENCIAS_POR_DEFECTO);
+-}
+-
+-/**
+- * PUT /docente/notificaciones/preferencias
+- * Guarda y enseguida genera los recordatorios que correspondan con la nueva
+- * anticipación (así no hay que esperar a la próxima pasada horaria).
+- */
+-export async function guardarPreferencias(usuarioId, datos) {
+-  if (datos.email && !correoDisponible()) {
+-    throw new ErrorDelAula("El envío de correos no está configurado en el servidor", { status: 409, campo: "email" });
+-  }
+-  const valores = {
+-    anticipacion_dias: datos.anticipacionDias,
+-    notif_cambios_temas: datos.temas,
+-    notif_examenes: datos.examenes,
+-    notif_email: datos.email,
+-  };
+-  const fila = await prisma.preferencias_notificacion.upsert({
+-    where: { usuario_id: usuarioId },
+-    create: { usuario_id: usuarioId, ...valores },
+-    update: valores,
+-  });
+-  const nuevos = await generarRecordatorios({ usuarioId });
+-  return { preferencias: aFormaPreferencias(fila), nuevos };
+-}
++export {
++  listarNotificaciones,
++  contarNoLeidas,
++  marcarLeida,
++  marcarTodasLeidas,
++  verPreferencias,
++  guardarPreferencias,
++} from "../notificaciones/bandeja.service.js";
+diff --git a/backend/src/modules/docente/planificacion.service.js b/backend/src/modules/docente/planificacion.service.js
+index 3f0e69c..719b216 100644
+--- a/backend/src/modules/docente/planificacion.service.js
++++ b/backend/src/modules/docente/planificacion.service.js
+@@ -12,6 +12,8 @@
+ 
+ import { prisma } from "../../config/prisma.js";
+ import { cursadaDelDocente } from "./acceso.js";
++import { avisarAInstitucion } from "../notificaciones/avisar.js";
++import { usuarioDeInstitucion } from "../notificaciones/destinatarios.js";
+ 
+ export const SELECCION_PLANIFICACION = {
+   fundamentacion: true,
+@@ -35,7 +37,7 @@ export function aFormaPlanificacion(fila) {
+ 
+ /** PUT /docente/cursadas/:id/planificacion */
+ export async function guardarPlanificacion(usuarioId, cursadaId, datos) {
+-  const { cursada } = await cursadaDelDocente(usuarioId, cursadaId);
++  const { profesorId, cursada } = await cursadaDelDocente(usuarioId, cursadaId);
+ 
+   const valores = {
+     fundamentacion: datos.fundamentacion,
+@@ -51,5 +53,41 @@ export async function guardarPlanificacion(usuarioId, cursadaId, datos) {
+     select: SELECCION_PLANIFICACION,
+   });
+ 
++  await avisarPlanificacion(usuarioId, profesorId, cursada);
+   return aFormaPlanificacion(fila);
+ }
++
++/**
++ * Aviso importante a la institución: "X actualizó la planificación de …".
++ * Para no llenarle la bandeja si el docente guarda varias veces seguidas, no
++ * se repite mientras haya uno SIN LEER de la misma materia de las últimas 24 h.
++ */
++async function avisarPlanificacion(usuarioId, profesorId, cursada) {
++  try {
++    const materia = `${cursada.materia} · ${cursada.aula}`;
++    const institucion = await usuarioDeInstitucion(cursada.institucionId);
++    if (!institucion) return;
++    const yaAvisado = await prisma.notificaciones.findFirst({
++      where: {
++        usuario_id: institucion,
++        tipo: "planificacion",
++        leido: false,
++        titulo: { contains: materia },
++        fecha_creacion: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
++      },
++      select: { id: true },
++    });
++    if (yaAvisado) return;
++    await avisarAInstitucion({
++      cursadaId: cursada.id,
++      profesorId,
++      actorId: usuarioId,
++      tipo: "planificacion",
++      importancia: "alta",
++      titulo: ({ docente, materia: deLaMateria }) => `${docente} actualizó la planificación de ${deLaMateria}`,
++      enlace: "/institucion/materias",
++    });
++  } catch (error) {
++    console.error("[planificacion] no se pudo avisar a la institución:", error.message);
++  }
++}
+diff --git a/backend/src/modules/docente/recordatorios.service.js b/backend/src/modules/docente/recordatorios.service.js
+index 75952de..a5c337d 100644
+--- a/backend/src/modules/docente/recordatorios.service.js
++++ b/backend/src/modules/docente/recordatorios.service.js
+@@ -21,18 +21,23 @@
+  *
+  * enviarRecordatoriosPorCorreo() junta los recordatorios todavía no enviados de
+  * quienes pidieron email y les manda UN correo con todos (no uno por actividad).
++ *
++ * procesarRecordatorios() además manda el resumen diario de las novedades
++ * menores (notificaciones/resumen.service.js), que sale desde las 18 h.
+  */
+ 
+ import { prisma } from "../../config/prisma.js";
+ import { hoyArgentina, textoAFecha, fechaATexto } from "../../utils/fechas.js";
+ import { correoDisponible, enviarCorreo, escaparHtml } from "../../utils/correo.js";
++import { anunciarEnVivo } from "../notificaciones/notificar.js";
++import { enviarResumenDiario } from "../notificaciones/resumen.service.js";
+ 
+ export const ANTICIPACION_MAXIMA = 14;
+ export const PREFERENCIAS_POR_DEFECTO = {
+   anticipacion_dias: 2,
+   notif_examenes: true,
+   notif_cambios_temas: true,
+-  notif_email: false,
++  notif_email: true, // migración 009: el mail viene activado
+ };
+ 
+ const NOMBRE_TIPO = { tema: "Tema", examen: "Examen", trabajo_practico: "Entrega de TP" };
+@@ -104,6 +109,11 @@ export async function generarRecordatorios({ usuarioId = null, hoy = hoyArgentin
+ 
+   if (filas.length === 0) return 0;
+   const { count } = await prisma.notificaciones.createMany({ data: filas, skipDuplicates: true });
++  // Campanita en vivo: a quien le tocó algún recordatorio se le actualiza el
++  // contador en las pestañas abiertas (sin aviso emergente: titulo null).
++  if (count > 0) {
++    for (const usuarioId of new Set(filas.map((f) => f.usuario_id))) await anunciarEnVivo(usuarioId);
++  }
+   return count;
+ }
+ 
+@@ -120,7 +130,11 @@ export async function enviarRecordatoriosPorCorreo() {
+       tipo: "recordatorio",
+       enviado: false,
+       fecha_creacion: { gte: hace2Dias },
+-      usuarios: { activo: true, preferencias_notificacion: { notif_email: true } },
++      // El mail viene activado (migración 009): sin fila de preferencias también cuenta.
++      usuarios: {
++        activo: true,
++        OR: [{ preferencias_notificacion: { is: null } }, { preferencias_notificacion: { is: { notif_email: true } } }],
++      },
+     },
+     orderBy: [{ usuario_id: "asc" }, { id: "asc" }],
+     select: {
+@@ -180,7 +194,10 @@ export async function procesarRecordatorios() {
+   try {
+     const nuevos = await generarRecordatorios();
+     const correos = await enviarRecordatoriosPorCorreo();
+-    if (nuevos || correos) console.log(`[recordatorios] ${nuevos} nuevos, ${correos} correos enviados`);
++    const resumenes = await enviarResumenDiario(); // novedades menores: un mail por día, desde las 18 h
++    if (nuevos || correos || resumenes) {
++      console.log(`[recordatorios] ${nuevos} nuevos, ${correos} correos enviados, ${resumenes} resúmenes diarios`);
++    }
+   } catch (error) {
+     console.error("[recordatorios] falló la pasada:", error.message);
+   } finally {
+diff --git a/backend/src/modules/institucion/calendario.service.js b/backend/src/modules/institucion/calendario.service.js
+index a162c0b..ac5d002 100644
+--- a/backend/src/modules/institucion/calendario.service.js
++++ b/backend/src/modules/institucion/calendario.service.js
+@@ -25,6 +25,7 @@
+  */
+ 
+ import { prisma } from "../../config/prisma.js";
++import { notificar } from "../notificaciones/notificar.js";
+ import { ErrorDeInstitucion } from "./institucion.service.js";
+ import {
+   textoAFecha,
+@@ -187,10 +188,8 @@ async function avisarADocentes(institucionId, evento, encabezado) {
+     const titulo = `${encabezado}: ${NOMBRE_TIPO[evento.tipo] ?? "Evento"} "${evento.titulo}" ${cuando}`.slice(0, 150);
+     const mensaje = [institucion?.nombre, evento.descripcion].filter(Boolean).join("\n");
+ 
+-    const { count } = await prisma.notificaciones.createMany({
+-      data: usuarios.map((usuario_id) => ({ usuario_id, tipo: "aviso", titulo, mensaje })),
+-    });
+-    return count;
++    // Importante: campanita al instante y mail en el momento.
++    return await notificar({ usuarios, tipo: "aviso", importancia: "alta", titulo, mensaje, enlace: "/docente/agenda" });
+   } catch (error) {
+     console.error("[calendario] no se pudo avisar a los docentes:", error.message);
+     return 0;
+diff --git a/backend/src/modules/institucion/invitaciones.service.js b/backend/src/modules/institucion/invitaciones.service.js
+index 6fa2300..22aa84b 100644
+--- a/backend/src/modules/institucion/invitaciones.service.js
++++ b/backend/src/modules/institucion/invitaciones.service.js
+@@ -23,6 +23,7 @@
+  */
+ 
+ import { prisma } from "../../config/prisma.js";
++import { avisarADocente } from "../notificaciones/avisar.js";
+ import { ErrorDeInstitucion } from "./institucion.service.js";
+ 
+ const nombreCompleto = (p) => `${p.nombre} ${p.apellido}`;
+@@ -107,6 +108,17 @@ export async function invitarDocente(institucionId, { cursadaId, profesorId, dni
+     },
+   });
+ 
++  // Aviso importante al docente: tiene que aceptar o rechazar la invitación.
++  await avisarADocente({
++    cursadaId: cursada.id,
++    profesorId: profesor.id,
++    tipo: "invitacion",
++    importancia: "alta",
++    titulo: ({ materia }) => `Te invitaron a dar ${materia}`,
++    mensaje: "Aceptá o rechazá la invitación desde tu Inicio.",
++    enlace: "/docente",
++  });
++
+   return { docente: nombreCompleto(profesor) };
+ }
+ 
+diff --git a/backend/src/modules/institucion/solicitudes.service.js b/backend/src/modules/institucion/solicitudes.service.js
+index 4e36c94..b430343 100644
+--- a/backend/src/modules/institucion/solicitudes.service.js
++++ b/backend/src/modules/institucion/solicitudes.service.js
+@@ -25,6 +25,7 @@
+  */
+ 
+ import { prisma } from "../../config/prisma.js";
++import { avisarADocente } from "../notificaciones/avisar.js";
+ import { ErrorDeInstitucion } from "./institucion.service.js";
+ import { hoyArgentina, textoAFecha } from "../../utils/fechas.js";
+ import { choqueAlAsignar, cuandoEsElChoque, dondeEsElChoque } from "../../utils/choques.js";
+@@ -139,8 +140,10 @@ async function solicitudPendiente(cliente, institucionId, solicitudId) {
+ 
+ /** POST /institucion/solicitudes/:id/aceptar */
+ export async function aceptarSolicitud(institucionId, usuarioId, solicitudId) {
+-  return prisma.$transaction(async (tx) => {
++  let aceptada = null;
++  const resultado = await prisma.$transaction(async (tx) => {
+     const solicitud = await solicitudPendiente(tx, institucionId, solicitudId);
++    aceptada = solicitud;
+ 
+     // Los horarios de la materia no pueden pisarse con otra clase del docente.
+     const ocupado = await choqueAlAsignar(tx, { cursadaId: solicitud.cursada_id, profesorId: solicitud.profesor_id });
+@@ -156,6 +159,19 @@ export async function aceptarSolicitud(institucionId, usuarioId, solicitudId) {
+     if (!resultado) throw new ErrorDeInstitucion("Esta materia ya tiene un docente asignado");
+     return resultado;
+   });
++
++  // Aviso importante al docente, recién con la asignación confirmada.
++  await avisarADocente({
++    cursadaId: aceptada.cursada_id,
++    profesorId: aceptada.profesor_id,
++    actorId: usuarioId,
++    tipo: "solicitud",
++    importancia: "alta",
++    titulo: ({ materia }) => `Te aceptaron en ${materia}`,
++    mensaje: "Ya podés trabajar en el aula desde Mis aulas.",
++    enlace: "/docente/cursadas",
++  });
++  return resultado;
+ }
+ 
+ /** POST /institucion/solicitudes/:id/rechazar */
+@@ -171,4 +187,14 @@ export async function rechazarSolicitud(institucionId, usuarioId, solicitudId) {
+     data: { estado: "rechazada", fecha_respuesta: new Date(), respondida_por: usuarioId },
+   });
+   if (count === 0) throw new ErrorDeInstitucion("Esta solicitud ya fue respondida");
++
++  await avisarADocente({
++    cursadaId: solicitud.cursada_id,
++    profesorId: solicitud.profesor_id,
++    actorId: usuarioId,
++    tipo: "solicitud",
++    importancia: "alta",
++    titulo: ({ materia }) => `La institución rechazó tu pedido para ${materia}`,
++    enlace: "/docente/nueva-aula",
++  });
+ }
+diff --git a/frontend/src/app/(docente)/docente/notificaciones/page.jsx b/frontend/src/app/(docente)/docente/notificaciones/page.jsx
+index 5999a31..35c6ca4 100644
+--- a/frontend/src/app/(docente)/docente/notificaciones/page.jsx
++++ b/frontend/src/app/(docente)/docente/notificaciones/page.jsx
+@@ -2,17 +2,15 @@
+  * PÁGINA /docente/notificaciones — avisos de lo que hay que preparar
+  * -----------------------------------------------------------------------------
+  * Requisito "personalizar notificaciones": a la izquierda, las preferencias
+- * (con cuántos días de anticipación y de qué); a la derecha, los avisos. Se
+- * llega desde la campanita de la barra.
++ * (con cuántos días de anticipación y de qué); a la derecha, los avisos
++ * (ListaNotificaciones, común con la institución). Se llega desde la campanita.
+  */
+ 
+-import Link from "next/link";
+ import { exigirUsuario } from "@/lib/sesion";
+ import { pedirApi } from "@/lib/api";
+ import Alerta from "@/components/ui/Alerta";
+ import FormularioPreferencias from "@/components/docente/FormularioPreferencias";
+-import { marcarLeida, marcarTodasLeidas } from "@/lib/acciones-notificaciones";
+-import { formatoFechaHora } from "@/lib/formatos";
++import ListaNotificaciones from "@/components/panel/ListaNotificaciones";
+ 
+ export const metadata = {
+   title: "Notificaciones | Mi Agenda Docente",
+@@ -21,8 +19,8 @@ export const metadata = {
+ export default async function PaginaNotificaciones() {
+   await exigirUsuario("profesor");
+   const [lista, prefs] = await Promise.all([
+-    pedirApi("/docente/notificaciones"),
+-    pedirApi("/docente/notificaciones/preferencias"),
++    pedirApi("/notificaciones"),
++    pedirApi("/notificaciones/preferencias"),
+   ]);
+   const notificaciones = lista.ok ? lista.datos.notificaciones : [];
+   const noLeidas = lista.ok ? lista.datos.noLeidas : 0;
+@@ -31,7 +29,9 @@ export default async function PaginaNotificaciones() {
+     <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-8">
+       <header>
+         <h1 className="text-2xl font-semibold text-zinc-900">Notificaciones</h1>
+-        <p className="text-sm text-zinc-500">Te avisamos con anticipación los temas y evaluaciones que tenés que preparar.</p>
++        <p className="text-sm text-zinc-500">
++          Te avisamos con anticipación los temas y evaluaciones que tenés que preparar, y las novedades de tus instituciones.
++        </p>
+       </header>
+ 
+       <div className="grid grid-cols-1 items-start gap-6 @4xl:grid-cols-[22rem_1fr]">
+@@ -44,56 +44,15 @@ export default async function PaginaNotificaciones() {
+           )}
+         </section>
+ 
+-        <section aria-labelledby="titulo-avisos" className="flex min-w-0 flex-col gap-3">
+-          <div className="flex flex-wrap items-center justify-between gap-2">
+-            <h2 id="titulo-avisos" className="text-lg font-semibold text-zinc-900">
+-              Avisos {noLeidas > 0 && <span className="text-sm font-normal text-zinc-500">· {noLeidas} sin leer</span>}
+-            </h2>
+-            {noLeidas > 0 && (
+-              <form action={marcarTodasLeidas}>
+-                <button type="submit" className="text-sm text-sky-700 underline underline-offset-4 hover:text-sky-900">
+-                  Marcar todas como leídas
+-                </button>
+-              </form>
+-            )}
+-          </div>
+-
+-          {!lista.ok && <Alerta>{lista.datos.error ?? "No se pudieron cargar las notificaciones."}</Alerta>}
+-
+-          {lista.ok && notificaciones.length === 0 ? (
+-            <p className="rounded-xl border border-dashed border-zinc-300 bg-white p-8 text-center text-sm text-zinc-500">
+-              No tenés avisos. Cuando se acerque un tema o una evaluación con fecha en tu planificación, aparece acá.
+-            </p>
+-          ) : (
+-            <ul className="flex flex-col gap-2">
+-              {notificaciones.map((n) => (
+-                <li key={n.id}
+-                  className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border p-4 ${n.leido ? "border-zinc-200 bg-white" : "border-sky-200 bg-sky-50"}`}>
+-                  <div className="min-w-0">
+-                    <p className={`text-sm ${n.leido ? "text-zinc-700" : "font-semibold text-zinc-900"}`}>{n.titulo}</p>
+-                    {n.mensaje && <p className="whitespace-pre-wrap text-sm text-zinc-600">{n.mensaje}</p>}
+-                    <p className="mt-1 text-xs text-zinc-400">{formatoFechaHora(n.fecha)}</p>
+-                  </div>
+-                  <div className="flex shrink-0 items-center gap-3 text-sm">
+-                    {n.actividad && (
+-                      <Link href={`/docente/cursadas/${n.actividad.cursadaId}`} className="text-sky-700 underline underline-offset-4 hover:text-sky-900">
+-                        Ver planificación
+-                      </Link>
+-                    )}
+-                    {!n.leido && (
+-                      <form action={marcarLeida}>
+-                        <input type="hidden" name="id" value={n.id} />
+-                        <button type="submit" className="text-zinc-500 underline underline-offset-4 hover:text-zinc-800">
+-                          Marcar como leída
+-                        </button>
+-                      </form>
+-                    )}
+-                  </div>
+-                </li>
+-              ))}
+-            </ul>
+-          )}
+-        </section>
++        {lista.ok ? (
++          <ListaNotificaciones
++            notificaciones={notificaciones}
++            noLeidas={noLeidas}
++            textoVacio="No tenés avisos. Cuando se acerque un tema o una evaluación de tu planificación, o la institución responda un pedido, aparece acá."
++          />
++        ) : (
++          <Alerta>{lista.datos.error ?? "No se pudieron cargar las notificaciones."}</Alerta>
++        )}
+       </div>
+     </main>
+   );
+diff --git a/frontend/src/app/api/notificaciones/conteo/route.js b/frontend/src/app/api/notificaciones/conteo/route.js
+index 6683b06..f6433e5 100644
+--- a/frontend/src/app/api/notificaciones/conteo/route.js
++++ b/frontend/src/app/api/notificaciones/conteo/route.js
+@@ -1,8 +1,10 @@
+ /**
+- * GET /api/notificaciones/conteo — cuántas notificaciones sin leer tiene el docente
++ * GET /api/notificaciones/conteo — cuántas notificaciones sin leer hay
+  * -----------------------------------------------------------------------------
+- * Route Handler (servidor): lo consulta la campanita de la barra, que es un
+- * componente de cliente y no puede leer la cookie httpOnly con el token.
++ * Route Handler (servidor): lo consulta la campanita, que es un componente de
++ * cliente y no puede leer la cookie httpOnly con el token. Sirve para el
++ * docente y para la institución. Es el respaldo de la conexión en vivo
++ * (/api/notificaciones/stream): se consulta al cambiar de página y cada 2 min.
+  * Para leer datos desde el navegador se usa un GET como este, no una Server
+  * Action (ver app/api/agenda/route.js).
+  */
+@@ -10,7 +12,7 @@
+ import { pedirApi } from "@/lib/api";
+ 
+ export async function GET() {
+-  const { ok, datos } = await pedirApi("/docente/notificaciones/conteo");
++  const { ok, datos } = await pedirApi("/notificaciones/conteo");
+   // Sin sesión o con la API caída, la campanita simplemente no muestra número.
+   return Response.json({ noLeidas: ok ? datos.noLeidas : 0 });
+ }
+diff --git a/frontend/src/components/docente/FormularioPreferencias.jsx b/frontend/src/components/docente/FormularioPreferencias.jsx
+index a2b2c31..5aef456 100644
+--- a/frontend/src/components/docente/FormularioPreferencias.jsx
++++ b/frontend/src/components/docente/FormularioPreferencias.jsx
+@@ -63,7 +63,7 @@ export default function FormularioPreferencias({ preferencias }) {
+       <div className="flex flex-col gap-1">
+         <label className={`flex items-center gap-2 text-sm ${preferencias.emailDisponible ? "text-zinc-700" : "text-zinc-400"}`}>
+           <input type="checkbox" name="email" defaultChecked={valores.email} disabled={!preferencias.emailDisponible} />
+-          Además, mandarme un correo
++          Además, mandarme un correo (lo importante al momento; lo demás, en un resumen diario a las 18 h)
+         </label>
+         {!preferencias.emailDisponible && (
+           <p className="text-xs text-zinc-500">El envío de correos todavía no está configurado en el servidor.</p>
+diff --git a/frontend/src/components/panel/LayoutPanel.jsx b/frontend/src/components/panel/LayoutPanel.jsx
+index c06a333..6158afc 100644
+--- a/frontend/src/components/panel/LayoutPanel.jsx
++++ b/frontend/src/components/panel/LayoutPanel.jsx
+@@ -11,14 +11,21 @@ import { pedirApi } from "@/lib/api";
+ import { MENU_POR_TIPO, NOMBRE_DEL_PANEL } from "@/lib/menu";
+ import MenuLateral from "@/components/panel/MenuLateral";
+ 
++/** Página con todas las notificaciones de cada panel ("Ver todas" de la campanita). */
++const HREF_NOTIFICACIONES = {
++  profesor: "/docente/notificaciones",
++  institucion: "/institucion/notificaciones",
++};
++
+ export default async function LayoutPanel({ tipo, children }) {
+   const usuario = await exigirUsuario(tipo, { permitirClaveTemporal: true });
+ 
+-  // Notificaciones sin leer (por ahora solo las recibe el docente). Se calcula
+-  // en el servidor: cuando una acción refresca la página (por ejemplo "Marcar
+-  // todas como leídas"), el contador se actualiza en el mismo momento.
+-  const conNotificaciones = tipo === "profesor";
+-  const conteo = conNotificaciones ? await pedirApi("/docente/notificaciones/conteo") : null;
++  // Notificaciones sin leer (docente e institución; el superadmin no recibe).
++  // Se calcula en el servidor: cuando una acción refresca la página (por
++  // ejemplo "Marcar todas como leídas"), el contador se actualiza en el mismo
++  // momento. Después lo mantiene al día la conexión en vivo de la campanita.
++  const conNotificaciones = tipo === "profesor" || tipo === "institucion";
++  const conteo = conNotificaciones ? await pedirApi("/notificaciones/conteo") : null;
+   const noLeidas = conteo?.ok ? conteo.datos.noLeidas : 0;
+ 
+   return (
+@@ -30,6 +37,7 @@ export default async function LayoutPanel({ tipo, children }) {
+         usuario={{ nombre: usuario.perfil?.nombre ?? usuario.email, email: usuario.email }}
+         conNotificaciones={conNotificaciones}
+         noLeidasIniciales={noLeidas}
++        hrefNotificaciones={HREF_NOTIFICACIONES[tipo] ?? null}
+       />
+       {/* lg:pl-64 = el ancho del menú fijo; lg:px-6 = aire entre el menú y el contenido.
+           @container: las páginas reparten sus columnas según el espacio que les queda
+diff --git a/frontend/src/components/panel/MenuLateral.jsx b/frontend/src/components/panel/MenuLateral.jsx
+index 5f1d580..e96dfc9 100644
+--- a/frontend/src/components/panel/MenuLateral.jsx
++++ b/frontend/src/components/panel/MenuLateral.jsx
+@@ -13,6 +13,11 @@
+  *
+  * Es componente de cliente por usePathname (qué sección resaltar), el estado
+  * abierto/cerrado del panel del celular y el contador de notificaciones.
++ *
++ * Notificaciones (docente e institución): la campanita va arriba del menú en
++ * escritorio y en la barra de arriba en el celular. El contador se actualiza
++ * en vivo (useNotificacionesEnVivo) y, cuando llega una nueva, aparece un
++ * aviso emergente abajo a la derecha.
+  */
+ 
+ import { useEffect, useRef, useState } from "react";
+@@ -20,7 +25,9 @@ import Link from "next/link";
+ import { usePathname } from "next/navigation";
+ import { cerrarSesion } from "@/lib/acciones-auth";
+ import Icono from "@/components/panel/Icono";
+-import useNoLeidas from "@/components/panel/useNoLeidas";
++import useNotificacionesEnVivo from "@/components/panel/useNotificacionesEnVivo";
++import Campanita from "@/components/panel/Campanita";
++import AvisoEmergente from "@/components/panel/AvisoEmergente";
+ 
+ /**
+  * Una sección está activa si es la página actual o una de sus subpáginas.
+@@ -84,19 +91,22 @@ function Seccion({ item, ruta, noLeidas, conPestana, alElegir }) {
+ }
+ 
+ /** Lo que va adentro del menú (igual en escritorio y en el panel del celular). */
+-function ContenidoMenu({ menu, panel, usuario, ruta, noLeidas, conPestana, alElegir }) {
++function ContenidoMenu({ menu, panel, usuario, ruta, noLeidas, conPestana, alElegir, campanita = null }) {
+   const inicio = menu.trabajo[0]?.href ?? "/";
+   return (
+     <div className="flex h-full flex-col">
+-      <Link href={inicio} onClick={alElegir} className="flex items-center gap-3 px-5 pb-6 pt-6">
+-        <span aria-hidden="true" className="grid size-10 place-items-center rounded-xl bg-white text-lg font-bold text-tinta">
+-          M
+-        </span>
+-        <span className="leading-tight">
+-          <span className="block font-bold text-white">Mi Agenda Docente</span>
+-          <span className="block text-sm text-sky-100/70">Panel {panel.toLowerCase()}</span>
+-        </span>
+-      </Link>
++      <div className="flex items-center gap-2 pb-6 pl-5 pr-3 pt-6">
++        <Link href={inicio} onClick={alElegir} className="flex min-w-0 flex-1 items-center gap-3">
++          <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-xl bg-white text-lg font-bold text-tinta">
++            M
++          </span>
++          <span className="min-w-0 leading-tight">
++            <span className="block font-bold text-white">Mi Agenda Docente</span>
++            <span className="block text-sm text-sky-100/70">Panel {panel.toLowerCase()}</span>
++          </span>
++        </Link>
++        {campanita}
++      </div>
+ 
+       <nav aria-label="Secciones" className="flex flex-1 flex-col gap-4 pl-3 pr-3">
+         <ul className="flex flex-col gap-1">
+@@ -147,9 +157,16 @@ function ContenidoMenu({ menu, panel, usuario, ruta, noLeidas, conPestana, alEle
+   );
+ }
+ 
+-export default function MenuLateral({ menu, panel, usuario, conNotificaciones = false, noLeidasIniciales = 0 }) {
++export default function MenuLateral({
++  menu,
++  panel,
++  usuario,
++  conNotificaciones = false,
++  noLeidasIniciales = 0,
++  hrefNotificaciones = null,
++}) {
+   const ruta = usePathname();
+-  const noLeidas = useNoLeidas({ inicial: noLeidasIniciales, ruta, activo: conNotificaciones });
++  const { noLeidas, ultima } = useNotificacionesEnVivo({ inicial: noLeidasIniciales, ruta, activo: conNotificaciones });
+   const [abierto, setAbierto] = useState(false);
+   const botonMenu = useRef(null);
+   const panelMovil = useRef(null);
+@@ -178,7 +195,8 @@ export default function MenuLateral({ menu, panel, usuario, conNotificaciones =
+     <>
+       {/* Escritorio: menú fijo */}
+       <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 overflow-y-auto bg-tinta lg:block">
+-        <ContenidoMenu {...props} conPestana />
++        <ContenidoMenu {...props} conPestana
++          campanita={conNotificaciones && <Campanita noLeidas={noLeidas} ultima={ultima} hrefTodas={hrefNotificaciones} variante="escritorio" />} />
+       </aside>
+ 
+       {/* Celular y tablet: barra de arriba */}
+@@ -193,16 +211,9 @@ export default function MenuLateral({ menu, panel, usuario, conNotificaciones =
+           Mi Agenda Docente
+         </Link>
+         {conNotificaciones && (
+-          <Link href="/docente/notificaciones" aria-label={noLeidas ? `Notificaciones: ${noLeidas} sin leer` : "Notificaciones"}
+-            className="relative ml-auto rounded-md p-2 hover:bg-tinta-suave">
+-            <Icono nombre="campana" className="size-6" />
+-            {noLeidas > 0 && (
+-              <span aria-hidden="true"
+-                className="absolute right-0.5 top-0.5 min-w-5 rounded-full bg-amber-300 px-1 text-center text-[11px] font-bold leading-5 text-tinta">
+-                {noLeidas > 99 ? "99+" : noLeidas}
+-              </span>
+-            )}
+-          </Link>
++          <div className="ml-auto">
++            <Campanita noLeidas={noLeidas} ultima={ultima} hrefTodas={hrefNotificaciones} variante="movil" />
++          </div>
+         )}
+       </header>
+ 
+@@ -220,6 +231,9 @@ export default function MenuLateral({ menu, panel, usuario, conNotificaciones =
+           </div>
+         </div>
+       )}
++
++      {/* Aviso emergente cuando llega una notificación en vivo (key: cada una arranca su reloj). */}
++      {conNotificaciones && ultima && <AvisoEmergente key={ultima.llegada} aviso={ultima} />}
+     </>
+   );
+ }
+diff --git a/frontend/src/lib/acciones-notificaciones.js b/frontend/src/lib/acciones-notificaciones.js
+index 7f11514..abc1803 100644
+--- a/frontend/src/lib/acciones-notificaciones.js
++++ b/frontend/src/lib/acciones-notificaciones.js
+@@ -1,9 +1,13 @@
+ "use server";
+ /**
+- * SERVER ACTIONS DE NOTIFICACIONES DEL DOCENTE
++ * SERVER ACTIONS DE NOTIFICACIONES (docente e institución)
+  * -----------------------------------------------------------------------------
+- * guardarPreferencias(estadoAnterior, formulario) → useActionState del formulario
+- * marcarLeida(formulario) / marcarTodasLeidas()   → botones de la lista
++ * guardarPreferencias(estadoAnterior, formulario)     → formulario del docente
++ * guardarMailInstitucion(estadoAnterior, formulario)  → interruptor de mail de la institución
++ * marcarLeida(formulario) / marcarTodasLeidas()        → lista y campanita
++ *
++ * Todas usan /api/v1/notificaciones (común a las dos cuentas). Revalidan el
++ * layout entero: el contador de la campanita vive en el menú de todas las páginas.
+  */
+ 
+ import { revalidatePath } from "next/cache";
+@@ -18,7 +22,7 @@ export async function guardarPreferencias(estadoAnterior, formulario) {
+     email: formulario.get("email") === "on",
+   };
+ 
+-  const { ok, datos } = await pedirApi("/docente/notificaciones/preferencias", { metodo: "PUT", cuerpo: valores });
++  const { ok, datos } = await pedirApi("/notificaciones/preferencias", { metodo: "PUT", cuerpo: valores });
+   if (!ok) {
+     const errores = erroresPorCampo(datos);
+     return { intento, valores, errores, mensaje: Object.keys(errores).length > 0 ? null : datos.error };
+@@ -28,15 +32,29 @@ export async function guardarPreferencias(estadoAnterior, formulario) {
+   return { intento, valores: datos.preferencias, errores: {}, exito: true, nuevos: datos.nuevos };
+ }
+ 
++export async function guardarMailInstitucion(estadoAnterior, formulario) {
++  const intento = (estadoAnterior?.intento ?? 0) + 1;
++  const valores = { email: formulario.get("email") === "on" };
++
++  const { ok, datos } = await pedirApi("/notificaciones/preferencias", { metodo: "PUT", cuerpo: valores });
++  if (!ok) {
++    const errores = erroresPorCampo(datos);
++    return { intento, valores, errores, mensaje: Object.keys(errores).length > 0 ? null : datos.error };
++  }
++
++  revalidatePath("/institucion/notificaciones");
++  return { intento, valores: { email: datos.preferencias.email }, errores: {}, exito: true };
++}
++
+ export async function marcarLeida(formulario) {
+   const id = Number(formulario.get("id"));
+   if (Number.isSafeInteger(id) && id > 0) {
+-    await pedirApi(`/docente/notificaciones/${id}/leida`, { metodo: "PATCH" });
++    await pedirApi(`/notificaciones/${id}/leida`, { metodo: "PATCH" });
+   }
+-  revalidatePath("/docente/notificaciones");
++  revalidatePath("/", "layout");
+ }
+ 
+ export async function marcarTodasLeidas() {
+-  await pedirApi("/docente/notificaciones/leer-todas", { metodo: "POST" });
+-  revalidatePath("/docente/notificaciones");
++  await pedirApi("/notificaciones/leer-todas", { metodo: "POST" });
++  revalidatePath("/", "layout");
+ }
+diff --git a/frontend/src/lib/api.js b/frontend/src/lib/api.js
+index cb992dd..fcac78e 100644
+--- a/frontend/src/lib/api.js
++++ b/frontend/src/lib/api.js
+@@ -16,9 +16,14 @@ import "server-only";
+ import { cookies } from "next/headers";
+ import { COOKIE_SESION } from "@/lib/rutas";
+ 
+-export async function pedirApi(ruta, { metodo = "GET", cuerpo } = {}) {
++/** El JWT de la sesión (cookie httpOnly), o undefined si no hay sesión. */
++export async function tokenDeSesion() {
+   const almacenCookies = await cookies();
+-  const token = almacenCookies.get(COOKIE_SESION)?.value;
++  return almacenCookies.get(COOKIE_SESION)?.value;
++}
++
++export async function pedirApi(ruta, { metodo = "GET", cuerpo } = {}) {
++  const token = await tokenDeSesion();
+ 
+   const cabeceras = {};
+   if (token) cabeceras.Authorization = `Bearer ${token}`;
+diff --git a/frontend/src/lib/menu.js b/frontend/src/lib/menu.js
+index 39a2916..39563c8 100644
+--- a/frontend/src/lib/menu.js
++++ b/frontend/src/lib/menu.js
+@@ -35,7 +35,9 @@ export const MENU_POR_TIPO = {
+       { etiqueta: "Docentes", href: "/institucion/docentes", icono: "personas" },
+       { etiqueta: "Avisos", href: "/institucion/avisos", icono: "megafono" },
+     ],
+-    cuenta: [],
++    cuenta: [
++      { etiqueta: "Notificaciones", href: "/institucion/notificaciones", icono: "campana", contador: "notificaciones" },
++    ],
+   },
+   profesor: {
+     trabajo: [
+=== NUEVO: backend/src/modules/notificaciones/avisar.js
+/**
+ * ATAJOS PARA AVISAR ENTRE DOCENTES E INSTITUCIONES
+ * -----------------------------------------------------------------------------
+ * Resuelven a qué cuenta va el aviso y arman el texto con el nombre del docente
+ * y la materia ("Ana Gómez pidió entrar a Matemática · 3° B"); después llaman
+ * a notificar(). Igual que notificar(), NUNCA tiran: un aviso que no se pudo
+ * crear no hace fallar la acción que ya se hizo.
+ *
+ * `titulo` es una función que recibe { docente, materia } y devuelve el texto.
+ */
+
+import { notificar } from "./notificar.js";
+import { usuarioDeInstitucion, usuarioDeProfesor, nombreDeProfesor, datosDeCursada } from "./destinatarios.js";
+
+/** Aviso a la institución de una materia por algo que hizo su docente. */
+export async function avisarAInstitucion({ cursadaId, profesorId, actorId = null, tipo, importancia, titulo, mensaje = null, enlace }) {
+  try {
+    const [cursada, docente] = await Promise.all([datosDeCursada(cursadaId), nombreDeProfesor(profesorId)]);
+    if (!cursada) return 0;
+    const institucion = await usuarioDeInstitucion(cursada.institucionId);
+    return await notificar({
+      usuarios: [institucion],
+      actorId,
+      tipo,
+      importancia,
+      titulo: titulo({ docente, materia: cursada.materia }),
+      mensaje,
+      enlace,
+    });
+  } catch (error) {
+    console.error("[notificaciones] no se pudo avisar a la institución:", error.message);
+    return 0;
+  }
+}
+
+/** Aviso a un docente por algo que hizo la institución sobre una materia. */
+export async function avisarADocente({ cursadaId, profesorId, actorId = null, tipo, importancia, titulo, mensaje = null, enlace }) {
+  try {
+    const [cursada, usuario] = await Promise.all([datosDeCursada(cursadaId), usuarioDeProfesor(profesorId)]);
+    if (!cursada) return 0;
+    return await notificar({
+      usuarios: [usuario],
+      actorId,
+      tipo,
+      importancia,
+      titulo: titulo({ materia: cursada.materia }),
+      mensaje,
+      enlace,
+    });
+  } catch (error) {
+    console.error("[notificaciones] no se pudo avisar al docente:", error.message);
+    return 0;
+  }
+}
+=== NUEVO: backend/src/modules/notificaciones/bandeja.service.js
+/**
+ * SERVICIO: LA BANDEJA DE NOTIFICACIONES (docente e institución)
+ * -----------------------------------------------------------------------------
+ * Lo que antes era solo del docente (docente/notificaciones.service.js), ahora
+ * para las dos cuentas. Cada función recibe el usuario de la sesión
+ * (req.usuario = { id, tipo }).
+ *
+ * Preferencias:
+ *   - docente: anticipación de los recordatorios, temas, exámenes y mail.
+ *   - institución: solo el mail (los recordatorios son cosa del docente).
+ */
+
+import { prisma } from "../../config/prisma.js";
+import { ErrorDelAula } from "../docente/acceso.js";
+import { correoDisponible } from "../../utils/correo.js";
+import { generarRecordatorios, PREFERENCIAS_POR_DEFECTO } from "../docente/recordatorios.service.js";
+import { fechaATexto } from "../../utils/fechas.js";
+import { contarNoLeidas, anunciarEnVivo } from "./notificar.js";
+
+const LIMITE = 50;
+
+export { contarNoLeidas };
+
+/** GET /notificaciones[?limite=8] → las últimas (no leídas primero) y cuántas no leyó. */
+export async function listarNotificaciones(usuario, { limite = LIMITE } = {}) {
+  const [noLeidas, filas] = await Promise.all([
+    contarNoLeidas(usuario.id),
+    prisma.notificaciones.findMany({
+      where: { usuario_id: usuario.id },
+      orderBy: [{ leido: "asc" }, { fecha_creacion: "desc" }, { id: "desc" }],
+      take: Math.min(Math.max(Number(limite) || LIMITE, 1), LIMITE),
+      select: {
+        id: true,
+        tipo: true,
+        importancia: true,
+        titulo: true,
+        mensaje: true,
+        enlace: true,
+        leido: true,
+        fecha_creacion: true,
+        actividades: { select: { id: true, tipo: true, fecha: true, cursada_id: true } },
+      },
+    }),
+  ]);
+
+  return {
+    noLeidas,
+    notificaciones: filas.map((n) => ({
+      id: n.id,
+      tipo: n.tipo,
+      importancia: n.importancia,
+      titulo: n.titulo,
+      mensaje: n.mensaje,
+      leido: n.leido,
+      fecha: n.fecha_creacion.toISOString(),
+      // Los recordatorios no tienen enlace guardado: llevan a la materia de su actividad.
+      enlace: n.enlace ?? (n.actividades ? `/docente/cursadas/${n.actividades.cursada_id}` : null),
+      actividad: n.actividades
+        ? { id: n.actividades.id, tipo: n.actividades.tipo, fecha: fechaATexto(n.actividades.fecha), cursadaId: n.actividades.cursada_id }
+        : null,
+    })),
+  };
+}
+
+/** PATCH /notificaciones/:id/leida — solo las propias (si no es suya: 404). */
+export async function marcarLeida(usuario, notificacionId) {
+  const { count } = await prisma.notificaciones.updateMany({
+    where: { id: notificacionId, usuario_id: usuario.id },
+    data: { leido: true },
+  });
+  if (count === 0) throw new ErrorDelAula("La notificación no existe", { status: 404 });
+  await anunciarEnVivo(usuario.id); // las otras pestañas abiertas bajan el contador
+}
+
+/** POST /notificaciones/leer-todas */
+export async function marcarTodasLeidas(usuario) {
+  const { count } = await prisma.notificaciones.updateMany({
+    where: { usuario_id: usuario.id, leido: false },
+    data: { leido: true },
+  });
+  await anunciarEnVivo(usuario.id);
+  return count;
+}
+
+const aFormaPreferencias = (usuario, fila) =>
+  usuario.tipo === "institucion"
+    ? { email: fila.notif_email, emailDisponible: correoDisponible() }
+    : {
+        anticipacionDias: fila.anticipacion_dias,
+        temas: fila.notif_cambios_temas,
+        examenes: fila.notif_examenes,
+        email: fila.notif_email,
+        emailDisponible: correoDisponible(), // si el servidor no tiene SMTP, el email no se puede activar
+      };
+
+/** GET /notificaciones/preferencias (si nunca las guardó: las de fábrica). */
+export async function verPreferencias(usuario) {
+  const fila = await prisma.preferencias_notificacion.findUnique({ where: { usuario_id: usuario.id } });
+  return aFormaPreferencias(usuario, fila ?? PREFERENCIAS_POR_DEFECTO);
+}
+
+/**
+ * PUT /notificaciones/preferencias
+ * Docente: guarda todo y enseguida genera los recordatorios que correspondan
+ * con la nueva anticipación. Institución: solo el mail.
+ */
+export async function guardarPreferencias(usuario, datos) {
+  if (datos.email && !correoDisponible()) {
+    throw new ErrorDelAula("El envío de correos no está configurado en el servidor", { status: 409, campo: "email" });
+  }
+  const valores =
+    usuario.tipo === "institucion"
+      ? { notif_email: datos.email }
+      : {
+          anticipacion_dias: datos.anticipacionDias,
+          notif_cambios_temas: datos.temas,
+          notif_examenes: datos.examenes,
+          notif_email: datos.email,
+        };
+  const fila = await prisma.preferencias_notificacion.upsert({
+    where: { usuario_id: usuario.id },
+    create: { usuario_id: usuario.id, ...valores },
+    update: valores,
+  });
+  const nuevos = usuario.tipo === "institucion" ? 0 : await generarRecordatorios({ usuarioId: usuario.id });
+  return { preferencias: aFormaPreferencias(usuario, fila), nuevos };
+}
+=== NUEVO: backend/src/modules/notificaciones/canal.js
+/**
+ * CANAL EN VIVO DE NOTIFICACIONES (en memoria)
+ * -----------------------------------------------------------------------------
+ * Cada pestaña abierta con la campanita mantiene una conexión SSE
+ * (GET /api/v1/notificaciones/stream). Esa conexión se suscribe acá con el id
+ * de su usuario; cuando notificar() crea un aviso, publica en el canal de cada
+ * destinatario y les llega a TODAS sus pestañas abiertas.
+ *
+ * Es memoria del proceso: alcanza con un solo servidor de Express (el caso
+ * del TP). Si algún día hubiera varios, esto se reemplaza por algo compartido
+ * (Redis, por ejemplo) sin tocar a quienes llaman a suscribir/publicar.
+ *
+ * Un Map de Sets y no un EventEmitter: cada conexión se da de baja con SU
+ * función, aunque dos pestañas del mismo usuario hayan pasado funciones iguales.
+ */
+
+const suscriptores = new Map(); // usuarioId → Set<función>
+
+/** Se suscribe al canal de un usuario. Devuelve la función para darse de baja. */
+export function suscribir(usuarioId, alRecibir) {
+  if (!suscriptores.has(usuarioId)) suscriptores.set(usuarioId, new Set());
+  const delUsuario = suscriptores.get(usuarioId);
+  const suscripcion = (evento) => alRecibir(evento); // una función propia por conexión
+  delUsuario.add(suscripcion);
+  return () => {
+    delUsuario.delete(suscripcion);
+    if (delUsuario.size === 0) suscriptores.delete(usuarioId);
+  };
+}
+
+/** Le manda un evento a todas las conexiones abiertas de un usuario. */
+export function publicar(usuarioId, evento) {
+  const delUsuario = suscriptores.get(usuarioId);
+  if (!delUsuario) return;
+  for (const suscripcion of [...delUsuario]) {
+    try {
+      suscripcion(evento);
+    } catch (error) {
+      // Una conexión rota no frena a las demás pestañas.
+      console.error("[notificaciones] no se pudo avisar en vivo:", error.message);
+    }
+  }
+}
+=== NUEVO: backend/src/modules/notificaciones/destinatarios.js
+/**
+ * ¿A QUÉ CUENTA (usuario) LE LLEGA EL AVISO?
+ * -----------------------------------------------------------------------------
+ * Las notificaciones se guardan por usuario_id. La institución tiene UNA cuenta
+ * (instituciones.usuario_id) y cada docente la suya (profesores.usuario_id).
+ * Devuelven null si no la encuentran: notificar() descarta los null.
+ */
+
+import { prisma } from "../../config/prisma.js";
+
+export async function usuarioDeInstitucion(institucionId) {
+  if (!institucionId) return null;
+  const fila = await prisma.instituciones.findUnique({ where: { id: institucionId }, select: { usuario_id: true } });
+  return fila?.usuario_id ?? null;
+}
+
+export async function usuarioDeProfesor(profesorId) {
+  if (!profesorId) return null;
+  const fila = await prisma.profesores.findUnique({ where: { id: profesorId }, select: { usuario_id: true } });
+  return fila?.usuario_id ?? null;
+}
+
+/** Nombre y apellido del docente, para el texto de los avisos ("Ana Gómez pidió…"). */
+export async function nombreDeProfesor(profesorId) {
+  if (!profesorId) return "Un docente";
+  const fila = await prisma.profesores.findUnique({ where: { id: profesorId }, select: { nombre: true, apellido: true } });
+  return fila ? `${fila.nombre} ${fila.apellido}` : "Un docente";
+}
+
+/** La materia y el curso de una cursada ("Matemática · 3° B") y su institución. */
+export async function datosDeCursada(cursadaId) {
+  const fila = await prisma.cursadas.findUnique({
+    where: { id: cursadaId },
+    select: { institucion_id: true, materias: { select: { nombre: true } }, aulas: { select: { nombre: true } } },
+  });
+  if (!fila) return null;
+  return { institucionId: fila.institucion_id, materia: `${fila.materias.nombre} · ${fila.aulas.nombre}` };
+}
+=== NUEVO: backend/src/modules/notificaciones/notificaciones.routes.js
+/**
+ * RUTAS DE NOTIFICACIONES (docente e institución) — /api/v1/notificaciones
+ * -----------------------------------------------------------------------------
+ *   GET   /                 → { noLeidas, notificaciones } (?limite=8 para el desplegable)
+ *   GET   /conteo           → { noLeidas } (para la campanita)
+ *   GET   /stream           → conexión en vivo (SSE) — ver abajo
+ *   PATCH /:id/leida        → marca una como leída
+ *   POST  /leer-todas       → marca todas como leídas
+ *   GET   /preferencias     → docente: { anticipacionDias, temas, examenes, email, emailDisponible }
+ *                             institución: { email, emailDisponible }
+ *   PUT   /preferencias     → lo mismo (la institución solo manda { email })
+ *
+ * El superadmin no recibe notificaciones (403).
+ */
+
+import { Router } from "express";
+import { authGuard } from "../../middlewares/authGuard.js";
+import { rolGuard } from "../../middlewares/rolGuard.js";
+import { ErrorDelAula } from "../docente/acceso.js";
+import { esquemaId, esquemaPreferencias, esquemaPreferenciasInstitucion, esquemaLimite } from "./notificaciones.schemas.js";
+import {
+  listarNotificaciones,
+  contarNoLeidas,
+  marcarLeida,
+  marcarTodasLeidas,
+  verPreferencias,
+  guardarPreferencias,
+} from "./bandeja.service.js";
+import { suscribir } from "./canal.js";
+
+const router = Router();
+
+router.use(authGuard, rolGuard("profesor", "institucion"));
+
+function responderError(res, error) {
+  if (!(error instanceof ErrorDelAula)) throw error; // 500: lo atrapa app.js
+  return res.status(error.status).json({
+    ok: false,
+    error: error.message,
+    campos: error.campo ? [{ campo: error.campo, mensaje: error.message }] : [],
+  });
+}
+
+router.get("/", async (req, res) => {
+  const limite = esquemaLimite.safeParse(req.query.limite);
+  return res.json({ ok: true, ...(await listarNotificaciones(req.usuario, { limite: limite.success ? limite.data : undefined })) });
+});
+
+router.get("/conteo", async (req, res) => {
+  return res.json({ ok: true, noLeidas: await contarNoLeidas(req.usuario.id) });
+});
+
+/**
+ * GET /stream — CONEXIÓN EN VIVO (Server-Sent Events)
+ * La respuesta no termina nunca: queda abierta y el servidor escribe un
+ * mensaje cada vez que el usuario recibe una notificación nueva.
+ *   event: conteo        → al conectarse, cuántas tiene sin leer
+ *   event: notificacion  → { noLeidas, titulo, enlace } (titulo null = solo cambió el conteo)
+ *   ": ping"             → un comentario cada 25 s para que nadie corte la conexión por inactividad
+ * El navegador la abre con EventSource (a través de /api/notificaciones/stream
+ * de Next, que le agrega el token) y se reconecta solo si se corta.
+ */
+const PING_MS = 25 * 1000;
+
+router.get("/stream", async (req, res) => {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no", // que ningún proxy junte los mensajes antes de mandarlos
+  });
+
+  const enviar = (evento, datos) => res.write(`event: ${evento}\ndata: ${JSON.stringify(datos)}\n\n`);
+
+  const darseDeBaja = suscribir(req.usuario.id, (datos) => enviar(datos.titulo ? "notificacion" : "conteo", datos));
+  const ping = setInterval(() => res.write(": ping\n\n"), PING_MS);
+  req.on("close", () => {
+    clearInterval(ping);
+    darseDeBaja();
+  });
+
+  try {
+    enviar("conteo", { noLeidas: await contarNoLeidas(req.usuario.id) });
+  } catch {
+    // Sin base en este momento: la campanita queda con el número que tenía.
+  }
+});
+
+router.post("/leer-todas", async (req, res) => {
+  return res.json({ ok: true, marcadas: await marcarTodasLeidas(req.usuario) });
+});
+
+router.get("/preferencias", async (req, res) => {
+  return res.json({ ok: true, preferencias: await verPreferencias(req.usuario) });
+});
+
+router.put("/preferencias", async (req, res) => {
+  const esquema = req.usuario.tipo === "institucion" ? esquemaPreferenciasInstitucion : esquemaPreferencias;
+  const datos = esquema.safeParse(req.body ?? {});
+  if (!datos.success) {
+    return res.status(400).json({
+      ok: false,
+      error: "Revisá los datos marcados",
+      campos: datos.error.issues.map((p) => ({ campo: p.path.join("."), mensaje: p.message })),
+    });
+  }
+  try {
+    return res.json({ ok: true, ...(await guardarPreferencias(req.usuario, datos.data)) });
+  } catch (error) {
+    return responderError(res, error);
+  }
+});
+
+router.patch("/:id/leida", async (req, res) => {
+  const id = esquemaId.safeParse(req.params.id);
+  if (!id.success) return res.status(404).json({ ok: false, error: "No existe" });
+  try {
+    await marcarLeida(req.usuario, id.data);
+    return res.json({ ok: true });
+  } catch (error) {
+    return responderError(res, error);
+  }
+});
+
+export default router;
+=== NUEVO: backend/src/modules/notificaciones/notificaciones.schemas.js
+/**
+ * ESQUEMAS DE VALIDACIÓN DE LA BANDEJA DE NOTIFICACIONES
+ * El docente usa el mismo de siempre (docente/notificaciones.schemas.js);
+ * la institución solo elige si recibe mails.
+ */
+
+import { z } from "zod";
+
+export { esquemaId, esquemaPreferencias } from "../docente/notificaciones.schemas.js";
+
+export const esquemaPreferenciasInstitucion = z.object({
+  email: z.boolean({ error: "Indicá si querés recibir correos" }),
+});
+
+export const esquemaLimite = z.coerce.number().int().min(1).max(50).optional();
+=== NUEVO: backend/src/modules/notificaciones/notificar.js
+/**
+ * NOTIFICAR — la única puerta para crear avisos
+ * -----------------------------------------------------------------------------
+ * Diseño: docs/superpowers/specs/2026-11-17-notificaciones-design.md
+ *
+ *   await notificar({ usuarios, actorId, tipo, importancia, titulo, mensaje, enlace })
+ *
+ * 1. Saca de la lista al usuario que hizo la acción (actorId) y los vacíos.
+ * 2. Guarda una fila por destinatario en `notificaciones`.
+ * 3. La anuncia en vivo (canal.js → SSE → campanita de cada pestaña abierta).
+ * 4. Si la importancia es 'alta', manda el mail en el momento a quien tenga
+ *    el mail activado (preferencias_notificacion.notif_email, que viene en
+ *    true; sin fila de preferencias también cuenta como activado). Los avisos
+ *    'normal' quedan con enviado = false y los junta el resumen diario
+ *    (resumen.service.js).
+ *
+ * NUNCA tira: si algo falla lo registra en la consola y devuelve lo que
+ * alcanzó a crear. Quien la llama (aceptar una solicitud, guardar un examen…)
+ * ya hizo su trabajo y no tiene que fallar por un aviso.
+ * Los mails salen sin que quien llama los espere (un SMTP lento no demora la
+ * respuesta de la API). En los tests, { esperarCorreos: true } los espera.
+ */
+
+import { prisma } from "../../config/prisma.js";
+import { correoDisponible, enviarCorreo, escaparHtml } from "../../utils/correo.js";
+import { publicar } from "./canal.js";
+import { sinActor, IMPORTANCIA } from "./reglas.js";
+
+const sitio = () => (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/+$/, "");
+
+/** Cuántas sin leer tiene un usuario (lo usan la campanita y el canal en vivo). */
+export function contarNoLeidas(usuarioId) {
+  return prisma.notificaciones.count({ where: { usuario_id: usuarioId, leido: false } });
+}
+
+/** Le avisa en vivo a todas las pestañas abiertas de un usuario cuántas tiene sin leer. */
+export async function anunciarEnVivo(usuarioId, { titulo = null, enlace = null } = {}) {
+  try {
+    publicar(usuarioId, { noLeidas: await contarNoLeidas(usuarioId), titulo, enlace });
+  } catch (error) {
+    console.error("[notificaciones] no se pudo anunciar en vivo:", error.message);
+  }
+}
+
+/** El mail de un aviso importante: asunto = título; texto y HTML con el link. */
+export function armarCorreoInmediato({ titulo, mensaje, enlace }) {
+  const link = `${sitio()}${enlace ?? ""}`;
+  const texto = [mensaje, "", `Entrá a verlo: ${link}`, "", "Mi Agenda Docente"].filter((l) => l !== undefined && l !== null).join("\n");
+  const html =
+    `<p><strong>${escaparHtml(titulo)}</strong></p>` +
+    (mensaje ? `<p>${escaparHtml(mensaje).replace(/\n/g, "<br>")}</p>` : "") +
+    `<p><a href="${escaparHtml(link)}">Entrá a verlo en Mi Agenda Docente</a></p>` +
+    `<p style="color:#71717a;font-size:13px">Podés dejar de recibir estos correos desde Notificaciones, en tu panel.</p>`;
+  return { asunto: titulo, texto, html };
+}
+
+/** Manda el mail de cada fila a su usuario (si lo tiene activado) y marca enviado. */
+async function enviarCorreosInmediatos(filas, { enviar, forzarCorreo }) {
+  if (!forzarCorreo && !correoDisponible()) return;
+  const usuarios = await prisma.usuarios.findMany({
+    where: { id: { in: filas.map((f) => f.usuario_id) }, activo: true },
+    select: { id: true, email: true, preferencias_notificacion: { select: { notif_email: true } } },
+  });
+  const porId = new Map(usuarios.map((u) => [u.id, u]));
+
+  for (const fila of filas) {
+    const usuario = porId.get(fila.usuario_id);
+    if (!usuario) continue;
+    if (usuario.preferencias_notificacion && !usuario.preferencias_notificacion.notif_email) continue;
+    try {
+      const correo = armarCorreoInmediato(fila);
+      await enviar({ para: usuario.email, asunto: correo.asunto, texto: correo.texto, html: correo.html });
+      await prisma.notificaciones.update({ where: { id: fila.id }, data: { enviado: true } });
+    } catch (error) {
+      // Queda con enviado = false: un mail que no salió no frena a los demás.
+      console.error("[notificaciones] no se pudo mandar el correo:", error.message);
+    }
+  }
+}
+
+/**
+ * Crea el aviso para cada destinatario. Devuelve cuántas filas creó.
+ * opciones (para tests): enviar (reemplaza a enviarCorreo), esperarCorreos,
+ * forzarCorreo (manda aunque el SMTP no esté configurado en el .env).
+ */
+export async function notificar(
+  { usuarios = [], actorId = null, tipo, importancia = IMPORTANCIA.NORMAL, titulo, mensaje = null, enlace = null },
+  { enviar = enviarCorreo, esperarCorreos = false, forzarCorreo = false } = {}
+) {
+  try {
+    const destinatarios = sinActor(usuarios, actorId);
+    if (destinatarios.length === 0) return 0;
+
+    const datos = { tipo, importancia, titulo: String(titulo).slice(0, 150), mensaje, enlace };
+    // Una por una (son pocos destinatarios): así se conoce el id de cada fila
+    // para marcarla enviada. MariaDB no soporta createManyAndReturn.
+    const filas = [];
+    for (const usuario_id of destinatarios) {
+      filas.push(await prisma.notificaciones.create({ data: { usuario_id, ...datos } }));
+    }
+
+    await Promise.all(destinatarios.map((u) => anunciarEnVivo(u, { titulo: datos.titulo, enlace })));
+
+    if (importancia === IMPORTANCIA.ALTA) {
+      const correos = enviarCorreosInmediatos(filas, { enviar, forzarCorreo }).catch((error) =>
+        console.error("[notificaciones] falló el envío de correos:", error.message)
+      );
+      if (esperarCorreos) await correos;
+    }
+    return filas.length;
+  } catch (error) {
+    console.error("[notificaciones] no se pudo crear el aviso:", error.message);
+    return 0;
+  }
+}
+=== NUEVO: backend/src/modules/notificaciones/reglas.js
+/**
+ * REGLAS DE LAS NOTIFICACIONES (funciones puras, sin base de datos)
+ * -----------------------------------------------------------------------------
+ * Diseño: docs/superpowers/specs/2026-11-17-notificaciones-design.md
+ * Se prueban en backend/test/notificaciones.test.js.
+ */
+
+import { escaparHtml } from "../../utils/correo.js";
+
+/** 'alta' → campanita + mail en el momento. 'normal' → campanita + resumen diario. */
+export const IMPORTANCIA = { ALTA: "alta", NORMAL: "normal" };
+
+/**
+ * Destinatarios finales: sin repetidos, sin vacíos (una institución o un
+ * docente que no se encontró) y sin el usuario que hizo la acción: nadie
+ * recibe un aviso de algo que hizo él mismo.
+ */
+export function sinActor(usuarios, actorId) {
+  const vistos = new Set();
+  for (const u of usuarios) {
+    if (u == null || u === actorId) continue;
+    vistos.add(u);
+  }
+  return [...vistos];
+}
+
+/** ¿Cambió la fecha ("AAAA-MM-DD") de una actividad? Solo eso dispara un aviso al editarla. */
+export function cambioDeFecha(anterior, nueva) {
+  return String(anterior ?? "") !== String(nueva ?? "");
+}
+
+/** Desde qué hora (de Argentina) sale el resumen diario de las novedades menores. */
+export const HORA_DEL_RESUMEN = 18;
+
+/** ¿Ya es hora de mandar el resumen? (de las 18:00 a las 23:59 de Argentina) */
+export function esHoraDelResumen(ahora = new Date()) {
+  const hora = Number(
+    new Intl.DateTimeFormat("en-GB", { hour: "2-digit", hourCycle: "h23", timeZone: "America/Argentina/Buenos_Aires" }).format(ahora)
+  );
+  return hora >= HORA_DEL_RESUMEN;
+}
+
+/** El mail del resumen diario: un solo correo con todas las novedades del usuario. */
+export function armarCorreoResumen(lista, sitio) {
+  const link = (n) => `${sitio}${n.enlace ?? ""}`;
+  const asunto = lista.length === 1 ? `Novedad del día: ${lista[0].titulo}` : `${lista.length} novedades del día`;
+  const texto = [
+    "Hola. Estas son las novedades de hoy en Mi Agenda Docente:",
+    "",
+    ...lista.map((n) => [`• ${n.titulo}`, n.mensaje ? `  ${n.mensaje.replace(/\n/g, "\n  ")}` : null, `  ${link(n)}`].filter(Boolean).join("\n")),
+    "",
+    "Podés dejar de recibir estos correos desde Notificaciones, en tu panel.",
+  ].join("\n");
+  const html =
+    "<p>Hola. Estas son las novedades de hoy en Mi Agenda Docente:</p><ul>" +
+    lista
+      .map(
+        (n) =>
+          `<li><a href="${escaparHtml(link(n))}"><strong>${escaparHtml(n.titulo)}</strong></a>` +
+          (n.mensaje ? `<br>${escaparHtml(n.mensaje).replace(/\n/g, "<br>")}` : "") +
+          "</li>"
+      )
+      .join("") +
+    '</ul><p style="color:#71717a;font-size:13px">Podés dejar de recibir estos correos desde Notificaciones, en tu panel.</p>';
+  return { asunto, texto, html };
+}
+=== NUEVO: backend/src/modules/notificaciones/resumen.service.js
+/**
+ * RESUMEN DIARIO POR MAIL DE LAS NOVEDADES MENORES
+ * -----------------------------------------------------------------------------
+ * Los avisos 'normal' (tema nuevo, aviso en el mural, ausencia recuperada…)
+ * aparecen al instante en la campanita, pero por mail se juntan en UN correo
+ * por día y por usuario, desde las 18 h de Argentina.
+ *
+ * Lo llama la pasada horaria de server.js (procesarRecordatorios). Antes de
+ * las 18 no hace nada; después, manda lo que haya pendiente. Cada aviso que
+ * entra en un correo queda con enviado = true, así que aunque la pasada corra
+ * varias veces (o el servidor se reinicie) nada se manda dos veces.
+ * Los recordatorios no entran: tienen su propio correo (recordatorios.service.js).
+ */
+
+import { prisma } from "../../config/prisma.js";
+import { correoDisponible, enviarCorreo } from "../../utils/correo.js";
+import { esHoraDelResumen, armarCorreoResumen, IMPORTANCIA } from "./reglas.js";
+
+const VENTANA_MS = 48 * 60 * 60 * 1000; // no mandar novedades viejas
+
+/** Devuelve cuántos correos mandó. */
+export async function enviarResumenDiario({ ahora = new Date(), enviar = enviarCorreo } = {}) {
+  if (!correoDisponible() || !esHoraDelResumen(ahora)) return 0;
+
+  const pendientes = await prisma.notificaciones.findMany({
+    where: {
+      importancia: IMPORTANCIA.NORMAL,
+      enviado: false,
+      tipo: { not: "recordatorio" },
+      fecha_creacion: { gte: new Date(ahora.getTime() - VENTANA_MS) },
+      usuarios: {
+        activo: true,
+        // El mail viene activado: sin fila de preferencias también cuenta.
+        OR: [{ preferencias_notificacion: { is: null } }, { preferencias_notificacion: { is: { notif_email: true } } }],
+      },
+    },
+    orderBy: [{ usuario_id: "asc" }, { id: "asc" }],
+    select: { id: true, usuario_id: true, titulo: true, mensaje: true, enlace: true, usuarios: { select: { email: true } } },
+  });
+
+  const porUsuario = new Map();
+  for (const n of pendientes) {
+    if (!porUsuario.has(n.usuario_id)) porUsuario.set(n.usuario_id, []);
+    porUsuario.get(n.usuario_id).push(n);
+  }
+
+  const sitio = (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/+$/, "");
+  let enviados = 0;
+  for (const lista of porUsuario.values()) {
+    const { asunto, texto, html } = armarCorreoResumen(lista, sitio);
+    try {
+      await enviar({ para: lista[0].usuarios.email, asunto, texto, html });
+      await prisma.notificaciones.updateMany({ where: { id: { in: lista.map((n) => n.id) } }, data: { enviado: true } });
+      enviados += 1;
+    } catch (error) {
+      // Queda pendiente para la próxima pasada.
+      console.error("[resumen] no se pudo mandar el correo:", error.message);
+    }
+  }
+  return enviados;
+}
+=== NUEVO: backend/test/notificaciones.test.js
+/**
+ * TESTS DE LAS REGLAS Y DEL CANAL EN VIVO DE NOTIFICACIONES (sin base de datos)
+ * Se corren con:  npm test   (node --test, incluido en Node 22)
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { sinActor, cambioDeFecha } from "../src/modules/notificaciones/reglas.js";
+import { suscribir, publicar } from "../src/modules/notificaciones/canal.js";
+
+test("sinActor saca repetidos y al usuario que hizo la acción", () => {
+  assert.deepEqual(sinActor([3, 5, 3, 7], 5), [3, 7]);
+  assert.deepEqual(sinActor([4], null), [4]);
+});
+
+test("sinActor descarta destinatarios vacíos (una institución sin cuenta)", () => {
+  assert.deepEqual(sinActor([null, 8, undefined], 1), [8]);
+});
+
+test("cambioDeFecha: misma fecha no es cambio, otra fecha sí", () => {
+  assert.equal(cambioDeFecha("2026-11-20", "2026-11-20"), false);
+  assert.equal(cambioDeFecha("2026-11-20", "2026-11-21"), true);
+});
+
+test("canal: dos suscriptores del mismo usuario, se da de baja uno y el otro sigue", () => {
+  const recibidosA = [];
+  const recibidosB = [];
+  const bajaA = suscribir(1, (ev) => recibidosA.push(ev));
+  const bajaB = suscribir(1, (ev) => recibidosB.push(ev));
+  bajaA();
+  const evento = { noLeidas: 2, titulo: "Hola", enlace: "/docente" };
+  publicar(1, evento);
+  assert.deepEqual(recibidosA, []);
+  assert.deepEqual(recibidosB, [evento]);
+  bajaB();
+});
+
+test("canal: publicar a otro usuario no llega", () => {
+  const recibidos = [];
+  const baja = suscribir(1, (ev) => recibidos.push(ev));
+  publicar(2, { noLeidas: 1, titulo: "x", enlace: null });
+  assert.equal(recibidos.length, 0);
+  baja();
+});
+
+test("canal: un suscriptor que falla no impide que les llegue a los demás", () => {
+  const recibidos = [];
+  const bajaRota = suscribir(9, () => {
+    throw new Error("conexión cerrada");
+  });
+  const baja = suscribir(9, (ev) => recibidos.push(ev));
+  publicar(9, { noLeidas: 1, titulo: "x", enlace: null });
+  assert.equal(recibidos.length, 1);
+  bajaRota();
+  baja();
+});
+
+// ---------------------------------------------------------------------------
+// Resumen diario por mail
+// ---------------------------------------------------------------------------
+import { esHoraDelResumen, armarCorreoResumen } from "../src/modules/notificaciones/reglas.js";
+
+test("esHoraDelResumen: 17:59 en Argentina todavía no, 18:00 sí", () => {
+  assert.equal(esHoraDelResumen(new Date("2026-11-17T20:59:00Z")), false);
+  assert.equal(esHoraDelResumen(new Date("2026-11-17T21:00:00Z")), true);
+  assert.equal(esHoraDelResumen(new Date("2026-11-18T02:30:00Z")), true); // 23:30 del 17
+  assert.equal(esHoraDelResumen(new Date("2026-11-18T03:30:00Z")), false); // 00:30 del 18
+});
+
+test("armarCorreoResumen escapa HTML", () => {
+  const { html, texto } = armarCorreoResumen([{ titulo: "<script>x</script>", mensaje: null, enlace: "/institucion" }], "http://sitio");
+  assert.ok(!html.includes("<script>"));
+  assert.ok(html.includes("&lt;script&gt;"));
+  assert.ok(texto.includes("http://sitio/institucion"));
+});
+
+test("armarCorreoResumen: asunto con una y con varias novedades", () => {
+  const una = armarCorreoResumen([{ titulo: "Tema nuevo", enlace: null }], "http://sitio");
+  assert.equal(una.asunto, "Novedad del día: Tema nuevo");
+  const tres = armarCorreoResumen(
+    [{ titulo: "a" }, { titulo: "b" }, { titulo: "c" }],
+    "http://sitio"
+  );
+  assert.equal(tres.asunto, "3 novedades del día");
+});
+=== NUEVO: backend/test/notificar.db.test.js
+/**
+ * TESTS DE notificar() CONTRA LA BASE DE DESARROLLO (XAMPP / MariaDB)
+ * -----------------------------------------------------------------------------
+ * Necesitan la base levantada y el .env del backend. Si no hay conexión, se
+ * saltean (no fallan): así `npm test` se puede correr en cualquier máquina.
+ * Cada test borra las filas que creó.
+ */
+
+import "dotenv/config";
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { prisma as cliente } from "../src/config/prisma.js";
+import { notificar } from "../src/modules/notificaciones/notificar.js";
+
+let prisma = null; // queda en null si no hay base: los tests se saltean
+let docente = null; // un usuario profesor activo de los datos de prueba
+const creadas = [];
+
+before(async () => {
+  try {
+    await cliente.$connect();
+    docente = await cliente.usuarios.findFirst({ where: { tipo_usuario: "profesor", activo: true }, select: { id: true } });
+    prisma = cliente;
+  } catch {
+    prisma = null; // sin MariaDB o con el cliente de Prisma generado para otro sistema
+  }
+});
+
+after(async () => {
+  if (!prisma) return;
+  if (creadas.length) await prisma.notificaciones.deleteMany({ where: { titulo: { in: creadas } } });
+  await prisma.$disconnect();
+});
+
+test("notificar: si enviarCorreo falla, no tira y no marca enviado", async (t) => {
+  if (!prisma || !docente) return t.skip("sin base de datos de desarrollo");
+  const titulo = `TEST correo que falla ${Date.now()}`;
+  creadas.push(titulo);
+  const enviarQueFalla = async () => {
+    throw new Error("SMTP caído");
+  };
+
+  const cantidad = await notificar(
+    { usuarios: [docente.id], tipo: "sistema", importancia: "alta", titulo, enlace: "/docente" },
+    { enviar: enviarQueFalla, esperarCorreos: true, forzarCorreo: true }
+  );
+
+  assert.equal(cantidad, 1);
+  const fila = await prisma.notificaciones.findFirst({ where: { titulo }, select: { enviado: true, importancia: true, enlace: true } });
+  assert.equal(fila.enviado, false);
+  assert.equal(fila.importancia, "alta");
+  assert.equal(fila.enlace, "/docente");
+});
+
+test("notificar: si el correo sale, marca enviado", async (t) => {
+  if (!prisma || !docente) return t.skip("sin base de datos de desarrollo");
+  const titulo = `TEST correo que sale ${Date.now()}`;
+  creadas.push(titulo);
+  const enviados = [];
+
+  await notificar(
+    { usuarios: [docente.id], tipo: "sistema", importancia: "alta", titulo },
+    { enviar: async (correo) => enviados.push(correo), esperarCorreos: true, forzarCorreo: true }
+  );
+
+  const fila = await prisma.notificaciones.findFirst({ where: { titulo }, select: { enviado: true } });
+  // Si el docente de prueba apagó el mail, no se manda nada (y está bien).
+  const prefs = await prisma.preferencias_notificacion.findUnique({ where: { usuario_id: docente.id } });
+  const conMail = prefs?.notif_email ?? true;
+  assert.equal(enviados.length, conMail ? 1 : 0);
+  assert.equal(fila.enviado, conMail);
+});
+
+test("notificar: no le avisa al actor", async (t) => {
+  if (!prisma || !docente) return t.skip("sin base de datos de desarrollo");
+  const cantidad = await notificar({ usuarios: [docente.id], actorId: docente.id, tipo: "sistema", titulo: "TEST actor" });
+  assert.equal(cantidad, 0);
+});
+=== NUEVO: docs/009_notificaciones_tiempo_real.sql
+-- =============================================================================
+-- MIGRACIÓN 009 — Notificaciones en tiempo real y por mail (docentes e instituciones)
+-- -----------------------------------------------------------------------------
+-- Diseño: docs/superpowers/specs/2026-11-17-notificaciones-design.md
+--
+-- 1) notificaciones.tipo suma los avisos nuevos entre docentes e instituciones:
+--      solicitud     → un docente pidió entrar a una materia / la institución respondió
+--      invitacion    → la institución invitó a un docente / el docente respondió
+--      ausencia      → un docente registró (o recuperó) una ausencia
+--      evaluacion    → examen o TP creado, movido de fecha o borrado
+--      planificacion → un docente guardó la planificación de una materia
+--      tema          → tema de clase nuevo o movido de fecha
+--      mural         → un docente publicó un aviso en el mural
+--    Un ENUM se amplía listando TODOS sus valores (los de antes quedan igual).
+--
+-- 2) notificaciones.importancia:
+--      'alta'   → campanita al instante + mail en el momento
+--      'normal' → campanita al instante + resumen diario por mail (18 h)
+--
+-- 3) notificaciones.enlace: la página del frontend a la que lleva el aviso
+--    (por ejemplo /institucion/solicitudes). Los avisos nuevos NO usan
+--    actividad_id: la FK borra en cascada y el aviso de "examen borrado"
+--    desaparecería junto con el examen.
+--
+-- 4) preferencias_notificacion.notif_email pasa a venir ACTIVADO: el aviso
+--    llega a la casilla de la cuenta salvo que la persona lo apague. Las filas
+--    que ya existían se activan UNA sola vez (solo mientras el default de la
+--    columna todavía sea FALSE, o sea la primera vez que se corre esto).
+--
+-- Es idempotente: se puede correr dos veces sin romper nada.
+-- Después de correrla, en backend/:  npx prisma generate
+-- (schema.prisma ya viene actualizado; `npx prisma db pull` genera lo mismo).
+-- =============================================================================
+
+ALTER TABLE notificaciones
+  MODIFY tipo ENUM('aviso','foro','examen','cambio_tema','sistema','recordatorio',
+                   'solicitud','invitacion','ausencia','evaluacion','planificacion','tema','mural') NOT NULL,
+  ADD COLUMN IF NOT EXISTS importancia ENUM('alta','normal') NOT NULL DEFAULT 'normal' AFTER tipo,
+  ADD COLUMN IF NOT EXISTS enlace VARCHAR(255) NULL AFTER mensaje;
+
+-- Solo la primera vez (mientras el default sea FALSE): activar el mail a todos.
+UPDATE preferencias_notificacion
+SET notif_email = TRUE
+WHERE (
+  SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'preferencias_notificacion'
+    AND COLUMN_NAME = 'notif_email'
+) IN ('0', 'FALSE', 'false');
+
+ALTER TABLE preferencias_notificacion
+  MODIFY notif_email BOOLEAN NOT NULL DEFAULT TRUE;
+=== NUEVO: frontend/src/app/(institucion)/institucion/notificaciones/page.jsx
+/**
+ * PÁGINA /institucion/notificaciones — lo importante que hacen los docentes
+ * -----------------------------------------------------------------------------
+ * A la izquierda, si la institución recibe también los avisos por correo; a la
+ * derecha, la lista. Se llega desde la campanita ("Ver todas") o el menú.
+ */
+
+import { exigirUsuario } from "@/lib/sesion";
+import { pedirApi } from "@/lib/api";
+import Alerta from "@/components/ui/Alerta";
+import ListaNotificaciones from "@/components/panel/ListaNotificaciones";
+import FormularioMailInstitucion from "@/components/institucion/FormularioMailInstitucion";
+
+export const metadata = {
+  title: "Notificaciones | Mi Agenda Docente",
+};
+
+export default async function PaginaNotificacionesInstitucion() {
+  await exigirUsuario("institucion");
+  const [lista, prefs] = await Promise.all([pedirApi("/notificaciones"), pedirApi("/notificaciones/preferencias")]);
+
+  return (
+    <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-8">
+      <header>
+        <h1 className="text-2xl font-semibold text-zinc-900">Notificaciones</h1>
+        <p className="text-sm text-zinc-500">
+          Te avisamos lo importante que hacen tus docentes: pedidos para entrar a una materia, ausencias, exámenes y TP, y planificaciones.
+        </p>
+      </header>
+
+      <div className="grid grid-cols-1 items-start gap-6 @4xl:grid-cols-[22rem_1fr]">
+        <section aria-labelledby="titulo-preferencias" className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm">
+          <h2 id="titulo-preferencias" className="mb-3 text-lg font-semibold text-zinc-900">Cómo te avisamos</h2>
+          {prefs.ok ? (
+            <FormularioMailInstitucion preferencias={prefs.datos.preferencias} />
+          ) : (
+            <Alerta>{prefs.datos.error ?? "No se pudieron cargar tus preferencias."}</Alerta>
+          )}
+        </section>
+
+        {lista.ok ? (
+          <ListaNotificaciones
+            notificaciones={lista.datos.notificaciones}
+            noLeidas={lista.datos.noLeidas}
+            textoVacio="No tenés avisos. Cuando un docente pida una materia, cargue una ausencia o un examen, aparece acá."
+          />
+        ) : (
+          <Alerta>{lista.datos.error ?? "No se pudieron cargar las notificaciones."}</Alerta>
+        )}
+      </div>
+    </main>
+  );
+}
+=== NUEVO: frontend/src/app/api/notificaciones/stream/route.js
+/**
+ * GET /api/notificaciones/stream — la campanita EN VIVO (Server-Sent Events)
+ * -----------------------------------------------------------------------------
+ * El navegador abre esta ruta con EventSource y la conexión queda abierta.
+ * Next la reenvía tal cual a GET /api/v1/notificaciones/stream del backend
+ * agregándole el token (el navegador no puede leer la cookie httpOnly), y va
+ * pasando cada mensaje apenas llega: "conteo" al conectarse y "notificacion"
+ * cada vez que hay un aviso nuevo.
+ *
+ * - request.signal: cuando se cierra la pestaña, se corta también la conexión
+ *   con el backend (si no, quedaría abierta para nada).
+ * - Sin sesión o con el backend caído: 204. Con 204 el EventSource deja de
+ *   reintentar; la campanita sigue con la consulta cada 2 minutos.
+ */
+
+import { tokenDeSesion } from "@/lib/api";
+
+export const dynamic = "force-dynamic";
+
+export async function GET(request) {
+  const token = await tokenDeSesion();
+  if (!token) return new Response(null, { status: 204 });
+
+  let respuesta;
+  try {
+    respuesta = await fetch(`${process.env.API_URL}/notificaciones/stream`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+      signal: request.signal,
+      cache: "no-store",
+    });
+  } catch {
+    return new Response(null, { status: 204 });
+  }
+  if (!respuesta.ok || !respuesta.body) return new Response(null, { status: 204 });
+
+  return new Response(respuesta.body, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+=== NUEVO: frontend/src/app/api/notificaciones/ultimas/route.js
+/**
+ * GET /api/notificaciones/ultimas — las últimas 8, para el desplegable de la campanita
+ * -----------------------------------------------------------------------------
+ * Devuelve { noLeidas, notificaciones } (ver GET /api/v1/notificaciones).
+ */
+
+import { pedirApi } from "@/lib/api";
+
+export async function GET() {
+  const { ok, datos } = await pedirApi("/notificaciones?limite=8");
+  if (!ok) return Response.json({ noLeidas: 0, notificaciones: [] }, { status: 502 });
+  return Response.json({ noLeidas: datos.noLeidas, notificaciones: datos.notificaciones });
+}
+=== NUEVO: frontend/src/components/institucion/FormularioMailInstitucion.jsx
+"use client";
+/**
+ * ¿LA INSTITUCIÓN RECIBE LAS NOTIFICACIONES POR MAIL?
+ * -----------------------------------------------------------------------------
+ * Un solo interruptor. Lo importante (solicitudes, ausencias, exámenes y TP,
+ * planificaciones) llega al momento; lo demás, en un resumen diario a las 18 h.
+ * Solo se puede activar si el servidor tiene el SMTP configurado.
+ */
+
+import { useActionState } from "react";
+import { guardarMailInstitucion } from "@/lib/acciones-notificaciones";
+import Boton from "@/components/ui/Boton";
+import Alerta from "@/components/ui/Alerta";
+
+export default function FormularioMailInstitucion({ preferencias }) {
+  const [estado, accion, cargando] = useActionState(guardarMailInstitucion, {
+    intento: 0,
+    valores: { email: preferencias.email },
+    errores: {},
+    mensaje: null,
+  });
+  const valores = estado.valores ?? preferencias;
+  const errores = estado.errores ?? {};
+
+  return (
+    <form key={estado.intento} action={accion} noValidate className="flex flex-col gap-4">
+      {estado.mensaje && <Alerta>{estado.mensaje}</Alerta>}
+      {estado.exito && <Alerta tipo="info">Preferencia guardada.</Alerta>}
+
+      <div className="flex flex-col gap-1">
+        <label className={`flex items-center gap-2 text-sm ${preferencias.emailDisponible ? "text-zinc-700" : "text-zinc-400"}`}>
+          <input type="checkbox" name="email" defaultChecked={valores.email} disabled={!preferencias.emailDisponible} />
+          Recibir las notificaciones por correo
+        </label>
+        <p className="text-xs text-zinc-500">
+          {preferencias.emailDisponible
+            ? "Lo importante te llega al momento; lo demás, en un resumen diario a las 18 h."
+            : "El envío de correos todavía no está configurado en el servidor."}
+        </p>
+        {errores.email && <p className="text-sm text-red-600">{errores.email}</p>}
+      </div>
+
+      <div>
+        <Boton cargando={cargando} textoCargando="Guardando...">Guardar</Boton>
+      </div>
+    </form>
+  );
+}
+=== NUEVO: frontend/src/components/panel/AvisoEmergente.jsx
+"use client";
+/**
+ * AVISO EMERGENTE: "llegó una notificación nueva" (abajo a la derecha, 6 s)
+ * -----------------------------------------------------------------------------
+ * Lo muestra MenuLateral cuando la conexión en vivo trae una notificación.
+ * Se monta con key={aviso.llegada}: cada aviso nuevo arranca su propio reloj.
+ * role="status" + aria-live: los lectores de pantalla lo anuncian sin
+ * interrumpir lo que la persona está haciendo.
+ */
+
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import Icono from "@/components/panel/Icono";
+
+const DURACION_MS = 6000;
+
+export default function AvisoEmergente({ aviso }) {
+  const [visible, setVisible] = useState(true);
+
+  useEffect(() => {
+    const reloj = setTimeout(() => setVisible(false), DURACION_MS);
+    return () => clearTimeout(reloj);
+  }, []);
+
+  return (
+    <div role="status" aria-live="polite" className="pointer-events-none fixed bottom-4 right-4 z-50 w-[min(24rem,calc(100vw-2rem))]">
+      {visible && aviso?.titulo && (
+        <div className="pointer-events-auto flex items-start gap-3 rounded-xl bg-tinta p-4 text-white shadow-2xl motion-safe:animate-[entrar_160ms_ease-out]">
+          <Icono nombre="campana" className="mt-0.5 size-5 shrink-0 text-amber-300" />
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold">Nueva notificación</p>
+            <p className="text-sm text-sky-100">{aviso.titulo}</p>
+            {aviso.enlace && (
+              <Link href={aviso.enlace} onClick={() => setVisible(false)} className="mt-1 inline-block text-sm text-amber-300 underline underline-offset-4">
+                Ver
+              </Link>
+            )}
+          </div>
+          <button type="button" onClick={() => setVisible(false)} className="rounded-md p-1 text-sky-100 hover:bg-tinta-suave">
+            <Icono nombre="cerrar" className="size-4" />
+            <span className="sr-only">Cerrar aviso</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+=== NUEVO: frontend/src/components/panel/Campanita.jsx
+"use client";
+/**
+ * CAMPANITA DE NOTIFICACIONES (en todas las páginas de los paneles)
+ * -----------------------------------------------------------------------------
+ * Botón con el ícono y el contador de no leídas. Al tocarlo abre un
+ * desplegable con las últimas 8: cada una lleva a su página (y queda leída),
+ * "Marcar todas como leídas" y "Ver todas".
+ *
+ * El número llega de afuera (useNotificacionesEnVivo, en MenuLateral), así la
+ * campanita de escritorio y la del celular muestran siempre lo mismo.
+ * `variante`: "escritorio" (en el menú lateral) o "movil" (barra de arriba);
+ * cambia dónde se abre el desplegable. Va con position: fixed porque el menú
+ * lateral tiene scroll propio y recortaría un desplegable absoluto.
+ */
+
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import Icono from "@/components/panel/Icono";
+import { marcarLeida, marcarTodasLeidas } from "@/lib/acciones-notificaciones";
+import { formatoFechaHora } from "@/lib/formatos";
+
+const POSICION = {
+  escritorio: "fixed left-[16.5rem] top-4 w-96",
+  movil: "fixed inset-x-2 top-16 sm:left-auto sm:right-2 sm:w-96",
+};
+
+export default function Campanita({ noLeidas, ultima, hrefTodas, variante = "escritorio" }) {
+  const [abierta, setAbierta] = useState(false);
+  const [lista, setLista] = useState(null); // null = cargando
+  const [error, setError] = useState(false);
+  const contenedor = useRef(null);
+  const boton = useRef(null);
+
+  // Al abrir (y si llega una nueva con el desplegable abierto) se piden las últimas.
+  useEffect(() => {
+    if (!abierta) return;
+    let vigente = true;
+    fetch("/api/notificaciones/ultimas", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((datos) => {
+        if (!vigente) return;
+        setLista(datos.notificaciones);
+        setError(false);
+      })
+      .catch(() => vigente && setError(true));
+    return () => {
+      vigente = false;
+    };
+  }, [abierta, ultima, noLeidas]);
+
+  // Escape o un click afuera la cierran.
+  useEffect(() => {
+    if (!abierta) return;
+    const alApretarTecla = (e) => {
+      if (e.key === "Escape") {
+        setAbierta(false);
+        boton.current?.focus();
+      }
+    };
+    const alClickear = (e) => {
+      if (!contenedor.current?.contains(e.target)) setAbierta(false);
+    };
+    document.addEventListener("keydown", alApretarTecla);
+    document.addEventListener("mousedown", alClickear);
+    return () => {
+      document.removeEventListener("keydown", alApretarTecla);
+      document.removeEventListener("mousedown", alClickear);
+    };
+  }, [abierta]);
+
+  const alElegir = (n) => {
+    if (!n.leido) {
+      const formulario = new FormData();
+      formulario.set("id", String(n.id));
+      marcarLeida(formulario); // no hace falta esperarla: el contador baja por la conexión en vivo
+    }
+    setAbierta(false);
+  };
+
+  const etiqueta = noLeidas ? `Notificaciones: ${noLeidas} sin leer` : "Notificaciones";
+
+  return (
+    <div ref={contenedor} className="relative">
+      <button ref={boton} type="button" onClick={() => setAbierta((a) => !a)} aria-expanded={abierta} aria-haspopup="true"
+        aria-label={etiqueta} title={etiqueta}
+        className="relative rounded-md p-2 text-sky-100 hover:bg-tinta-suave hover:text-white">
+        <Icono nombre="campana" className="size-6" />
+        {noLeidas > 0 && (
+          <span aria-hidden="true"
+            className="absolute right-0.5 top-0.5 min-w-5 rounded-full bg-amber-300 px-1 text-center text-[11px] font-bold leading-5 text-tinta tabular-nums">
+            {noLeidas > 99 ? "99+" : noLeidas}
+          </span>
+        )}
+      </button>
+
+      {abierta && (
+        <div role="dialog" aria-label="Últimas notificaciones"
+          className={`${POSICION[variante]} z-50 max-h-[75vh] overflow-y-auto rounded-xl border border-zinc-200 bg-white text-zinc-900 shadow-2xl motion-safe:animate-[entrar_160ms_ease-out]`}>
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-100 px-4 py-3">
+            <p className="font-semibold">Notificaciones</p>
+            {noLeidas > 0 && (
+              <form action={marcarTodasLeidas}>
+                <button type="submit" className="text-sm text-sky-700 underline underline-offset-4 hover:text-sky-900">
+                  Marcar todas como leídas
+                </button>
+              </form>
+            )}
+          </div>
+
+          {error && <p className="px-4 py-6 text-center text-sm text-zinc-500">No se pudieron cargar las notificaciones.</p>}
+          {!error && lista === null && <p className="px-4 py-6 text-center text-sm text-zinc-500">Cargando…</p>}
+          {!error && lista?.length === 0 && (
+            <p className="px-4 py-6 text-center text-sm text-zinc-500">No tenés notificaciones.</p>
+          )}
+          {!error && lista?.length > 0 && (
+            <ul className="divide-y divide-zinc-100">
+              {lista.map((n) => (
+                <li key={n.id}>
+                  <Link href={n.enlace ?? hrefTodas} onClick={() => alElegir(n)}
+                    className={`block px-4 py-3 hover:bg-zinc-50 ${n.leido ? "" : "bg-sky-50"}`}>
+                    <span className={`block text-sm ${n.leido ? "text-zinc-700" : "font-semibold text-zinc-900"}`}>
+                      {n.importancia === "alta" && !n.leido && <span className="sr-only">Importante: </span>}
+                      {n.titulo}
+                    </span>
+                    <span className="mt-0.5 block text-xs text-zinc-400">{formatoFechaHora(n.fecha)}</span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <Link href={hrefTodas} onClick={() => setAbierta(false)}
+            className="block border-t border-zinc-100 px-4 py-3 text-center text-sm font-medium text-sky-700 hover:bg-zinc-50">
+            Ver todas
+          </Link>
+        </div>
+      )}
+    </div>
+  );
+}
+=== NUEVO: frontend/src/components/panel/ListaNotificaciones.jsx
+/**
+ * LISTA DE NOTIFICACIONES (páginas /docente/notificaciones y /institucion/notificaciones)
+ * -----------------------------------------------------------------------------
+ * Cada aviso con su título (link a la página donde se resuelve), el mensaje,
+ * la fecha, la etiqueta "Importante" y el botón para marcarlo como leído.
+ * Server Component: los botones son formularios con Server Actions, así
+ * funcionan aunque falle el JavaScript del navegador.
+ */
+
+import Link from "next/link";
+import { marcarLeida, marcarTodasLeidas } from "@/lib/acciones-notificaciones";
+import { formatoFechaHora } from "@/lib/formatos";
+
+export default function ListaNotificaciones({ notificaciones, noLeidas, textoVacio }) {
+  return (
+    <section aria-labelledby="titulo-avisos" className="flex min-w-0 flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="titulo-avisos" className="text-lg font-semibold text-zinc-900">
+          Avisos {noLeidas > 0 && <span className="text-sm font-normal text-zinc-500">· {noLeidas} sin leer</span>}
+        </h2>
+        {noLeidas > 0 && (
+          <form action={marcarTodasLeidas}>
+            <button type="submit" className="text-sm text-sky-700 underline underline-offset-4 hover:text-sky-900">
+              Marcar todas como leídas
+            </button>
+          </form>
+        )}
+      </div>
+
+      {notificaciones.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-zinc-300 bg-white p-8 text-center text-sm text-zinc-500">{textoVacio}</p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {notificaciones.map((n) => (
+            <li key={n.id}
+              className={`flex flex-wrap items-start justify-between gap-3 rounded-xl border p-4 ${n.leido ? "border-zinc-200 bg-white" : "border-sky-200 bg-sky-50"}`}>
+              <div className="min-w-0">
+                <p className={`text-sm ${n.leido ? "text-zinc-700" : "font-semibold text-zinc-900"}`}>
+                  {n.importancia === "alta" && (
+                    <span className="mr-2 inline-block rounded-full bg-amber-100 px-2 py-0.5 align-middle text-xs font-semibold text-amber-800">
+                      Importante
+                    </span>
+                  )}
+                  {n.titulo}
+                </p>
+                {n.mensaje && <p className="whitespace-pre-wrap text-sm text-zinc-600">{n.mensaje}</p>}
+                <p className="mt-1 text-xs text-zinc-400">{formatoFechaHora(n.fecha)}</p>
+              </div>
+              <div className="flex shrink-0 items-center gap-3 text-sm">
+                {n.enlace && (
+                  <Link href={n.enlace} className="text-sky-700 underline underline-offset-4 hover:text-sky-900">
+                    Ver
+                  </Link>
+                )}
+                {!n.leido && (
+                  <form action={marcarLeida}>
+                    <input type="hidden" name="id" value={n.id} />
+                    <button type="submit" className="text-zinc-500 underline underline-offset-4 hover:text-zinc-800">
+                      Marcar como leída
+                    </button>
+                  </form>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+=== NUEVO: frontend/src/components/panel/useNotificacionesEnVivo.js
+"use client";
+/**
+ * CAMPANITA EN VIVO: cuántas notificaciones sin leer hay y cuál llegó recién
+ * -----------------------------------------------------------------------------
+ * - En vivo: abre un EventSource a /api/notificaciones/stream. El backend
+ *   manda "conteo" al conectarse (y cuando se marcan como leídas en otra
+ *   pestaña) y "notificacion" con { noLeidas, titulo, enlace } cuando llega
+ *   un aviso nuevo. Si la conexión se corta, el navegador se reconecta solo.
+ * - Respaldo: además se consulta GET /api/notificaciones/conteo al cambiar de
+ *   página (`ruta`) y cada 2 minutos, por si la conexión en vivo no está.
+ *
+ * `inicial` lo calcula el servidor (LayoutPanel); quien usa el hook lo monta
+ * con key={inicial} para arrancar de nuevo con ese número. `activo: false` →
+ * no consulta nada (el panel del superadmin no tiene notificaciones).
+ * `ultima` es la notificación que llegó en vivo (para el aviso emergente).
+ */
+
+import { useEffect, useState } from "react";
+
+const CADA_MS = 2 * 60 * 1000;
+
+const leer = (evento) => {
+  try {
+    return JSON.parse(evento.data);
+  } catch {
+    return null;
+  }
+};
+
+export default function useNotificacionesEnVivo({ inicial = 0, ruta, activo = true }) {
+  const [noLeidas, setNoLeidas] = useState(inicial);
+  const [ultima, setUltima] = useState(null);
+
+  // Respaldo: consulta al cambiar de página y cada 2 minutos.
+  useEffect(() => {
+    if (!activo) return;
+    let vigente = true;
+    const consultar = () =>
+      fetch("/api/notificaciones/conteo", { cache: "no-store" })
+        .then((r) => r.json())
+        .then((datos) => vigente && setNoLeidas(Number(datos.noLeidas) || 0))
+        .catch(() => {}); // sin conexión: queda el último número
+    consultar();
+    const intervalo = setInterval(consultar, CADA_MS);
+    return () => {
+      vigente = false;
+      clearInterval(intervalo);
+    };
+  }, [ruta, activo]);
+
+  // En vivo: una sola conexión mientras el panel esté abierto.
+  useEffect(() => {
+    if (!activo || typeof EventSource === "undefined") return;
+    const fuente = new EventSource("/api/notificaciones/stream");
+    fuente.addEventListener("conteo", (e) => {
+      const datos = leer(e);
+      if (datos) setNoLeidas(Number(datos.noLeidas) || 0);
+    });
+    fuente.addEventListener("notificacion", (e) => {
+      const datos = leer(e);
+      if (!datos) return;
+      setNoLeidas(Number(datos.noLeidas) || 0);
+      setUltima({ titulo: datos.titulo, enlace: datos.enlace ?? null, llegada: Date.now() });
+    });
+    return () => fuente.close();
+  }, [activo]);
+
+  return { noLeidas, ultima };
+}

@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+/* Por ahora la app es solo en modo claro (no hay estilos oscuros en los
+   componentes). Cuando se diseñe el modo oscuro, se agrega acá. */
+:root {
+  /* color-scheme: light → los controles nativos (selects, selector de hora,
+     sugerencias) se dibujan claros aunque el sistema operativo esté en modo
+     oscuro. Nota de la cátedra: "en tema claro no se lee la materia". */
+  color-scheme: light;
+  --background: #ffffff;
+  --foreground: #171717;
+
+  /* Colores del panel (la agenda: tinta, hoja y renglón). */
+  --tinta: #12344d;        /* fondo del menú lateral */
+  --tinta-suave: #1f4a69;  /* hover en el menú */
+  --hoja: #f5f7f9;         /* fondo del contenido (y de la pestaña activa) */
+  --renglon: #dbe3ea;      /* bordes y separadores */
+  --celeste: #0369a1;      /* acciones: el mismo sky-700 del logo y la landing */
+
+  /* Licencias: estado de la justificación y resolución de cada clase. */
+  --verde: #1f7a5a;        /* justificada */
+  --bordo: #a8262f;        /* injustificada / clase suspendida */
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-tinta: var(--tinta);
+  --color-tinta-suave: var(--tinta-suave);
+  --color-hoja: var(--hoja);
+  --color-renglon: var(--renglon);
+  --color-celeste: var(--celeste);
+  --color-verde: var(--verde);
+  --color-bordo: var(--bordo);
+  --font-sans: var(--font-texto), ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  /* Antes había un "font-family: Arial" acá: pisaba la fuente que carga el
+     layout raíz, que se descargaba sin usarse. Ahora todo usa font-sans. */
+  font-family: var(--font-sans);
+}
+
+/* Foco visible para quien navega con teclado, igual en todo el sitio. Los
+   inputs que ya tienen su anillo (focus:ring) lo conservan. */
+:where(a, button, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--celeste);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* Sobre el azul tinta del menú, el celeste no se distingue: ahí el foco es claro. */
+.bg-tinta :where(a, button):focus-visible {
+  outline-color: #fcd34d;
+}
+
+/* ---------------------------------------------------------------------------
+   MENÚ LATERAL: la sección activa es una "pestaña de agenda". El color de la
+   hoja entra al menú y se une con el contenido; las dos esquinas curvas
+   (arriba y abajo, del lado del contenido) se dibujan con un degradado radial
+   para que la pestaña parezca recortada del papel.
+   --------------------------------------------------------------------------- */
+.pestana-activa {
+  position: relative;
+  background: var(--hoja);
+  color: var(--tinta);
+}
+.pestana-activa::before,
+.pestana-activa::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+.pestana-activa::before {
+  top: -14px;
+  background: radial-gradient(circle at 0 0, transparent 13.5px, var(--hoja) 14px);
+}
+.pestana-activa::after {
+  bottom: -14px;
+  background: radial-gradient(circle at 0 100%, transparent 13.5px, var(--hoja) 14px);
+}
+
+/* Calendario (FullCalendar, tema "classic"): botones y color principal con el
+   celeste del proyecto (sky-700 / sky-800 de Tailwind) en vez del azul de fábrica. */
+.calendario-docente {
+  --fc-classic-button: #0369a1;
+  --fc-classic-button-border: #0369a1;
+  --fc-classic-button-strong: #075985;
+  --fc-classic-button-strong-border: #0c4a6e;
+  --fc-classic-primary: #0369a1;
+  --fc-classic-today: #f0f9ff;
+  /* Fondo de los días feriados (eventos "de fondo"). El tema los pinta al 15 %
+     de su color, y así un feriado casi no se distingue: se sube. */
+  --fc-classic-background-event-opacity: 40%;
+}
+
+/* Entrada del panel del menú en el celular (se desliza desde la izquierda). */
+@keyframes entrar {
+  from {
+    transform: translateX(-100%);
+  }
+}
+
+/* Quien pidió "reducir movimiento" en su sistema no ve animaciones (el panel
+   del menú en el celular aparece sin deslizarse). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Aparición de los desplegables de la barra superior (campanita y usuario). */
+@keyframes aparecer {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+/* Celda "sin resolver" de la tira de días de una licencia: rayada. */
+.celda-sin-resolver {
+  background: repeating-linear-gradient(135deg, var(--renglon) 0 3px, var(--hoja) 3px 6px);
+  box-shadow: inset 0 0 0 1px #c5d2dd;
+}

@@ -1,0 +1,702 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model actividades {
+  id                      Int              @id @default(autoincrement())
+  cursada_id              Int
+  tipo                    actividades_tipo
+  titulo                  String           @db.VarChar(200)
+  descripcion             String?          @db.Text
+  contenido               String?          @db.LongText
+  fecha                   DateTime?        @db.Date
+  orden                   Int?
+  duracion_clases         Int?
+  generado_por_ia         Boolean          @default(false)
+  actividad_referencia_id Int?
+  fecha_creacion          DateTime         @default(now()) @db.DateTime(0)
+  cursadas                cursadas         @relation(fields: [cursada_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_act_cursada")
+  actividades             actividades?     @relation("actividadesToactividades", fields: [actividad_referencia_id], references: [id], onUpdate: Restrict, map: "fk_act_ref")
+  other_actividades       actividades[]    @relation("actividadesToactividades")
+  adjuntos                adjuntos[]
+  notas                   notas[]
+  notificaciones          notificaciones[]
+  publicaciones           publicaciones?
+
+  @@unique([id, cursada_id], map: "uq_act_cursada")
+  @@index([cursada_id], map: "fk_act_cursada")
+  @@index([actividad_referencia_id], map: "fk_act_ref")
+}
+
+model adjuntos {
+  id             Int            @id @default(autoincrement())
+  actividad_id   Int?
+  publicacion_id Int?
+  subido_por     Int?
+  nombre_archivo String         @db.VarChar(255)
+  url            String         @db.VarChar(500)
+  tipo_archivo   String?        @db.VarChar(50)
+  tamanio_kb     Int?
+  fecha_subida   DateTime       @default(now()) @db.DateTime(0)
+  actividades    actividades?   @relation(fields: [actividad_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_adj_act")
+  usuarios       usuarios?      @relation(fields: [subido_por], references: [id], onUpdate: Restrict, map: "fk_adj_autor")
+  publicaciones  publicaciones? @relation(fields: [publicacion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_adj_pub")
+
+  @@index([actividad_id], map: "fk_adj_act")
+  @@index([subido_por], map: "fk_adj_autor")
+  @@index([publicacion_id], map: "fk_adj_pub")
+}
+
+model asistencias {
+  id             Int                @id @default(autoincrement())
+  matricula_id   Int
+  cursada_id     Int
+  aula_id        Int
+  fecha          DateTime           @db.Date
+  estado         asistencias_estado
+  registrado_por Int?
+  cursadas       cursadas           @relation(fields: [cursada_id, aula_id], references: [id, aula_id], onUpdate: Restrict, map: "fk_asis_cursada")
+  matriculas     matriculas         @relation(fields: [matricula_id, aula_id], references: [id, aula_id], onUpdate: Restrict, map: "fk_asis_mat")
+  profesores     profesores?        @relation(fields: [registrado_por], references: [id], onUpdate: Restrict, map: "fk_asis_prof")
+
+  @@unique([matricula_id, cursada_id, fecha], map: "uq_asistencia")
+  @@index([cursada_id, aula_id], map: "fk_asis_cursada")
+  @@index([matricula_id, aula_id], map: "fk_asis_mat")
+  @@index([registrado_por], map: "fk_asis_prof")
+}
+
+/// Ausencias del docente por materia y día (migración 004).
+model ausencias_docente {
+  id                    Int                      @id @default(autoincrement())
+  profesor_id           Int
+  cursada_id            Int
+  fecha                 DateTime                 @db.Date
+  motivo                ausencias_docente_motivo
+  detalle               String?                  @db.VarChar(255)
+  contenidos_pendientes String?                  @db.Text
+  recuperada            Boolean                  @default(false)
+  publicacion_id        Int?
+  fecha_registro        DateTime                 @default(now()) @db.DateTime(0)
+  cursadas              cursadas                 @relation(fields: [cursada_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_aus_cursada")
+  profesores            profesores               @relation(fields: [profesor_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_aus_prof")
+  publicaciones         publicaciones?           @relation(fields: [publicacion_id], references: [id], onUpdate: Restrict, map: "fk_aus_pub")
+
+  @@unique([profesor_id, cursada_id, fecha], map: "uq_ausencia")
+  @@index([cursada_id], map: "fk_aus_cursada")
+  @@index([publicacion_id], map: "fk_aus_pub")
+}
+
+model aulas {
+  id               Int                @id @default(autoincrement())
+  institucion_id   Int
+  nombre           String             @db.VarChar(100)
+  nivel            String?            @db.VarChar(50)
+  turno            aulas_turno?
+  anio_lectivo     Int                @db.Year
+  codigo_publico   String?            @unique(map: "codigo_publico") @db.VarChar(50)
+  fecha_creacion   DateTime           @default(now()) @db.DateTime(0)
+  instituciones    instituciones      @relation(fields: [institucion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_aula_inst")
+  cursadas         cursadas[]
+  matriculas       matriculas[]
+  publicacion_aula publicacion_aula[]
+
+  @@unique([id, institucion_id], map: "uq_aula_inst")
+  @@unique([institucion_id, anio_lectivo, nombre, turno], map: "uq_aula_nombre")
+}
+
+model cursadas {
+  id                                                                                      Int                   @id @default(autoincrement())
+  institucion_id                                                                          Int
+  aula_id                                                                                 Int
+  materia_id                                                                              Int
+  profesor_id                                                                             Int?
+  profesor_suplente_id                                                                    Int?
+  codigo_invitacion                                                                       String?               @unique(map: "uq_cursada_codigo") @db.VarChar(32)
+  cursada_docente                                                                         cursada_docente[]
+  actividades                                                                             actividades[]
+  asistencias                                                                             asistencias[]
+  ausencias_docente                                                                       ausencias_docente[]
+  aulas                                                                                   aulas                 @relation(fields: [aula_id, institucion_id], references: [id, institucion_id], onDelete: Cascade, onUpdate: Restrict, map: "fk_cur_aula")
+  materias                                                                                materias              @relation(fields: [materia_id, institucion_id], references: [id, institucion_id], onUpdate: Restrict, map: "fk_cur_materia")
+  profesores_cursadas_profesor_idToprofesores                                             profesores?           @relation("cursadas_profesor_idToprofesores", fields: [profesor_id], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "fk_cur_prof")
+  profesores_cursadas_profesor_suplente_idToprofesores                                    profesores?           @relation("cursadas_profesor_suplente_idToprofesores", fields: [profesor_suplente_id], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "fk_cur_prof_sup")
+  institucion_profesor_cursadas_institucion_id_profesor_suplente_idToinstitucion_profesor institucion_profesor? @relation("cursadas_institucion_id_profesor_suplente_idToinstitucion_profesor", fields: [institucion_id, profesor_suplente_id], references: [institucion_id, profesor_id], onUpdate: Restrict, map: "fk_cur_suplente")
+  institucion_profesor_cursadas_institucion_id_profesor_idToinstitucion_profesor          institucion_profesor? @relation("cursadas_institucion_id_profesor_idToinstitucion_profesor", fields: [institucion_id, profesor_id], references: [institucion_id, profesor_id], onUpdate: Restrict, map: "fk_cur_titular")
+  horarios                                                                                horarios[]
+  licencia_curso                                                                          licencia_curso[]
+  notas                                                                                   notas[]
+  planificaciones                                                                         planificaciones?
+  solicitudes_cursada                                                                     solicitudes_cursada[]
+
+  @@unique([aula_id, materia_id], map: "uq_cursada")
+  @@unique([id, aula_id], map: "uq_cursada_aula")
+  @@index([aula_id, institucion_id], map: "fk_cur_aula")
+  @@index([materia_id, institucion_id], map: "fk_cur_materia")
+  @@index([profesor_id], map: "fk_cur_prof")
+  @@index([profesor_suplente_id], map: "fk_cur_prof_sup")
+  @@index([institucion_id, profesor_suplente_id], map: "fk_cur_suplente")
+  @@index([institucion_id, profesor_id], map: "fk_cur_titular")
+}
+
+model dispositivos_push {
+  id             Int                          @id @default(autoincrement())
+  usuario_id     Int
+  token          String                       @unique(map: "token") @db.VarChar(255)
+  plataforma     dispositivos_push_plataforma
+  fecha_registro DateTime                     @default(now()) @db.DateTime(0)
+  usuarios       usuarios                     @relation(fields: [usuario_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_push_usuario")
+
+  @@index([usuario_id], map: "fk_push_usuario")
+}
+
+model estudiantes {
+  id               Int           @id @default(autoincrement())
+  institucion_id   Int
+  nombre           String        @db.VarChar(100)
+  apellido         String        @db.VarChar(100)
+  dni              String?       @db.VarChar(20)
+  fecha_nacimiento DateTime?     @db.Date
+  contacto_tutor   String?       @db.VarChar(150)
+  instituciones    instituciones @relation(fields: [institucion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_est_inst")
+  matriculas       matriculas[]
+
+  @@unique([institucion_id, dni], map: "uq_est_dni")
+  @@unique([id, institucion_id], map: "uq_est_inst")
+}
+
+model eventos {
+  id             Int            @id @default(autoincrement())
+  ambito         eventos_ambito
+  institucion_id Int?
+  profesor_id    Int?
+  tipo           eventos_tipo
+  titulo         String         @db.VarChar(150)
+  descripcion    String?        @db.Text
+  fecha_inicio   DateTime       @db.DateTime(0)
+  fecha_fin      DateTime       @db.DateTime(0)
+  instituciones  instituciones? @relation(fields: [institucion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_ev_inst")
+  profesores     profesores?    @relation(fields: [profesor_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_ev_prof")
+
+  @@index([institucion_id], map: "fk_ev_inst")
+  @@index([profesor_id], map: "fk_ev_prof")
+}
+
+model horarios {
+  id          Int                 @id @default(autoincrement())
+  cursada_id  Int
+  dia_semana  horarios_dia_semana
+  hora_inicio DateTime            @db.Time(0)
+  hora_fin    DateTime            @db.Time(0)
+  cursadas    cursadas            @relation(fields: [cursada_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_hor_cursada")
+
+  @@unique([cursada_id, dia_semana, hora_inicio], map: "uq_horario")
+}
+
+model institucion_profesor {
+  id                                                                          Int           @id @default(autoincrement())
+  institucion_id                                                              Int
+  profesor_id                                                                 Int
+  cargo                                                                       String?       @db.VarChar(100)
+  horas_catedra                                                               Decimal?      @db.Decimal(5, 2)
+  fecha_inicio                                                                DateTime?     @db.Date
+  fecha_fin                                                                   DateTime?     @db.Date
+  cursadas_cursadas_institucion_id_profesor_suplente_idToinstitucion_profesor cursadas[]    @relation("cursadas_institucion_id_profesor_suplente_idToinstitucion_profesor")
+  cursadas_cursadas_institucion_id_profesor_idToinstitucion_profesor          cursadas[]    @relation("cursadas_institucion_id_profesor_idToinstitucion_profesor")
+  instituciones                                                               instituciones @relation(fields: [institucion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_ip_inst")
+  profesores                                                                  profesores    @relation(fields: [profesor_id], references: [id], onUpdate: Restrict, map: "fk_ip_prof")
+
+  @@unique([institucion_id, profesor_id], map: "uq_inst_prof")
+  @@index([profesor_id], map: "fk_ip_prof")
+}
+
+model instituciones {
+  id                                          Int                    @id @default(autoincrement())
+  usuario_id                                  Int                    @unique(map: "usuario_id")
+  creada_por                                  Int?
+  nombre                                      String                 @db.VarChar(150)
+  cue                                         String?                @unique(map: "cue") @db.VarChar(20)
+  direccion                                   String?                @db.VarChar(255)
+  telefono                                    String?                @db.VarChar(30)
+  tipo                                        instituciones_tipo?
+  nivel                                       instituciones_nivel?
+  estado                                      instituciones_estado   @default(pendiente)
+  fecha_alta                                  DateTime               @default(now()) @db.DateTime(0)
+  localidad                                   String?                @db.VarChar(100)
+  provincia                                   String?                @db.VarChar(100)
+  codigo_postal                               String?                @db.VarChar(10)
+  email_contacto                              String?                @db.VarChar(150)
+  sitio_web                                   String?                @db.VarChar(255)
+  director                                    String?                @db.VarChar(150)
+  vicedirector                                String?                @db.VarChar(150)
+  secretario                                  String?                @db.VarChar(150)
+  modalidad                                   String?                @db.VarChar(150)
+  turnos                                      String?                @db.VarChar(50)
+  anio_fundacion                              Int?                   @db.UnsignedSmallInt
+  resena                                      String?                @db.Text
+  aulas                                       aulas[]
+  estudiantes                                 estudiantes[]
+  eventos                                     eventos[]
+  institucion_profesor                        institucion_profesor[]
+  usuarios_instituciones_creada_porTousuarios usuarios?              @relation("instituciones_creada_porTousuarios", fields: [creada_por], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "fk_inst_creador")
+  usuarios_instituciones_usuario_idTousuarios usuarios               @relation("instituciones_usuario_idTousuarios", fields: [usuario_id], references: [id], onUpdate: Restrict, map: "fk_inst_usuario")
+  licencias                                   licencias[]
+  materias                                    materias[]
+  publicaciones                               publicaciones[]
+
+  @@index([creada_por], map: "fk_inst_creador")
+}
+
+model materias {
+  id             Int           @id @default(autoincrement())
+  institucion_id Int
+  nombre         String        @db.VarChar(100)
+  cursadas       cursadas[]
+  instituciones  instituciones @relation(fields: [institucion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_materia_inst")
+
+  @@unique([id, institucion_id], map: "uq_materia_inst")
+  @@unique([institucion_id, nombre], map: "uq_materia_nombre")
+}
+
+model catalogo_materias {
+  id     Int     @id @default(autoincrement())
+  nombre String  @unique(map: "uq_catalogo_materia_nombre") @db.VarChar(100)
+  activa Boolean @default(true)
+
+  @@index([activa, nombre], map: "idx_catalogo_materias_activa")
+}
+
+model matriculas {
+  id             Int             @id @default(autoincrement())
+  institucion_id Int
+  estudiante_id  Int
+  aula_id        Int
+  fecha_alta     DateTime        @db.Date
+  fecha_baja     DateTime?       @db.Date
+  asistencias    asistencias[]
+  aulas          aulas           @relation(fields: [aula_id, institucion_id], references: [id, institucion_id], onDelete: Cascade, onUpdate: Restrict, map: "fk_mat_aula")
+  estudiantes    estudiantes     @relation(fields: [estudiante_id, institucion_id], references: [id, institucion_id], onDelete: Cascade, onUpdate: Restrict, map: "fk_mat_est")
+  notas          notas[]
+  observaciones  observaciones[]
+
+  @@unique([id, aula_id], map: "uq_mat_aula")
+  @@unique([estudiante_id, aula_id], map: "uq_matricula")
+  @@index([aula_id, institucion_id], map: "fk_mat_aula")
+  @@index([estudiante_id, institucion_id], map: "fk_mat_est")
+}
+
+model notas {
+  id              Int          @id @default(autoincrement())
+  matricula_id    Int
+  cursada_id      Int
+  aula_id         Int
+  actividad_id    Int?
+  periodo         String?      @db.VarChar(50)
+  valor           Decimal      @db.Decimal(4, 2)
+  tipo_evaluacion String?      @db.VarChar(100)
+  fecha           DateTime?    @db.Date
+  observacion     String?      @db.Text
+  actividades     actividades? @relation(fields: [actividad_id, cursada_id], references: [id, cursada_id], onUpdate: Restrict, map: "fk_nota_act")
+  cursadas        cursadas     @relation(fields: [cursada_id, aula_id], references: [id, aula_id], onUpdate: Restrict, map: "fk_nota_cursada")
+  matriculas      matriculas   @relation(fields: [matricula_id, aula_id], references: [id, aula_id], onUpdate: Restrict, map: "fk_nota_mat")
+
+  @@index([actividad_id, cursada_id], map: "fk_nota_act")
+  @@index([cursada_id, aula_id], map: "fk_nota_cursada")
+  @@index([matricula_id, aula_id], map: "fk_nota_mat")
+}
+
+model notificaciones {
+  id             Int                        @id @default(autoincrement())
+  usuario_id     Int
+  tipo           notificaciones_tipo
+  importancia    notificaciones_importancia @default(normal)
+  publicacion_id Int?
+  actividad_id   Int?
+  titulo         String                     @db.VarChar(150)
+  mensaje        String?                    @db.Text
+  enlace         String?                    @db.VarChar(255)
+  leido          Boolean                    @default(false)
+  enviado        Boolean                    @default(false)
+  fecha_creacion DateTime                   @default(now()) @db.DateTime(0)
+  actividades    actividades?               @relation(fields: [actividad_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_notif_act")
+  publicaciones  publicaciones?             @relation(fields: [publicacion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_notif_pub")
+  usuarios       usuarios                   @relation(fields: [usuario_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_notif_usuario")
+
+  @@unique([usuario_id, actividad_id, tipo], map: "uq_notif_actividad")
+  @@index([actividad_id], map: "fk_notif_act")
+  @@index([publicacion_id], map: "fk_notif_pub")
+  @@index([usuario_id, leido, fecha_creacion], map: "ix_notif_bandeja")
+}
+
+model observaciones {
+  id           Int        @id @default(autoincrement())
+  matricula_id Int
+  profesor_id  Int
+  fecha        DateTime   @db.Date
+  tipo         String?    @db.VarChar(50)
+  texto        String     @db.Text
+  matriculas   matriculas @relation(fields: [matricula_id], references: [id], onUpdate: Restrict, map: "fk_obs_mat")
+  profesores   profesores @relation(fields: [profesor_id], references: [id], onUpdate: Restrict, map: "fk_obs_prof")
+
+  @@index([matricula_id], map: "fk_obs_mat")
+  @@index([profesor_id], map: "fk_obs_prof")
+}
+
+model preferencias_notificacion {
+  id                  Int      @id @default(autoincrement())
+  usuario_id          Int      @unique(map: "usuario_id")
+  anticipacion_dias   Int      @default(2) @db.UnsignedTinyInt
+  notif_examenes      Boolean  @default(true)
+  notif_cambios_temas Boolean  @default(true)
+  notif_foro          Boolean  @default(true)
+  notif_avisos        Boolean  @default(true)
+  notif_email         Boolean  @default(true)
+  usuarios            usuarios @relation(fields: [usuario_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_pref_usuario")
+}
+
+model planificaciones {
+  id                     Int      @id @default(autoincrement())
+  cursada_id             Int      @unique(map: "uq_plan_cursada")
+  fundamentacion         String?  @db.Text
+  objetivos              String?  @db.Text
+  criterios_acreditacion String?  @db.Text
+  bibliografia           String?  @db.Text
+  fecha_actualizacion    DateTime @default(now()) @db.DateTime(0)
+  cursadas               cursadas @relation(fields: [cursada_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_plan_cursada")
+}
+
+model profesor_legajo {
+  id                        Int        @id @default(autoincrement())
+  profesor_id               Int        @unique(map: "profesor_id")
+  antiguedad_anios          Decimal?   @db.Decimal(4, 1)
+  situacion_revista         String?    @db.VarChar(100)
+  titulos_adicionales       String?    @db.Text
+  horas_otras_instituciones Decimal?   @db.Decimal(5, 2)
+  observaciones             String?    @db.Text
+  actualizado_en            DateTime   @default(now()) @db.DateTime(0)
+  profesores                profesores @relation(fields: [profesor_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_legajo_prof")
+}
+
+model profesores {
+  id                                                 Int                    @id @default(autoincrement())
+  usuario_id                                         Int                    @unique(map: "usuario_id")
+  nombre                                             String                 @db.VarChar(100)
+  apellido                                           String                 @db.VarChar(100)
+  dni                                                String                 @unique(map: "dni") @db.VarChar(20)
+  fecha_nacimiento                                   DateTime?              @db.Date
+  telefono                                           String?                @db.VarChar(30)
+  domicilio                                          String?                @db.VarChar(255)
+  domicilio_numero                                   String?                @db.VarChar(20)
+  localidad                                          String?                @db.VarChar(100)
+  provincia                                          String?                @db.VarChar(100)
+  titulo                                             String?                @db.VarChar(150)
+  numero_empleado                                    String?                @db.VarChar(30)
+  cursada_docente                                    cursada_docente[]
+  asistencias                                        asistencias[]
+  ausencias_docente                                  ausencias_docente[]
+  cursadas_cursadas_profesor_idToprofesores          cursadas[]             @relation("cursadas_profesor_idToprofesores")
+  cursadas_cursadas_profesor_suplente_idToprofesores cursadas[]             @relation("cursadas_profesor_suplente_idToprofesores")
+  eventos                                            eventos[]
+  institucion_profesor                               institucion_profesor[]
+  licencia_curso                                     licencia_curso[]
+  licencias                                          licencias[]
+  observaciones                                      observaciones[]
+  profesor_legajo                                    profesor_legajo?
+  usuarios                                           usuarios               @relation(fields: [usuario_id], references: [id], onUpdate: Restrict, map: "fk_prof_usuario")
+  solicitudes_cursada                                solicitudes_cursada[]
+}
+
+model cursada_docente {
+  cursada_id         Int
+  profesor_id        Int
+  fecha_inicio       DateTime?  @db.Date
+  situacion_revista  situacion_revista?
+  cursadas           cursadas   @relation(fields: [cursada_id], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  profesores         profesores @relation(fields: [profesor_id], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([cursada_id, profesor_id])
+  @@index([profesor_id])
+}
+
+model publicacion_aula {
+  id             Int           @id @default(autoincrement())
+  publicacion_id Int
+  aula_id        Int
+  aulas          aulas         @relation(fields: [aula_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_pa_aula")
+  publicaciones  publicaciones @relation(fields: [publicacion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_pa_pub")
+
+  @@unique([publicacion_id, aula_id], map: "uq_pub_aula")
+  @@index([aula_id], map: "fk_pa_aula")
+}
+
+model publicaciones {
+  id                  Int                 @id @default(autoincrement())
+  tipo                publicaciones_tipo
+  autor_usuario_id    Int
+  institucion_id      Int?
+  padre_id            Int?
+  actividad_id        Int?                @unique(map: "actividad_id")
+  titulo              String?             @db.VarChar(150)
+  contenido           String              @db.Text
+  fecha_publicacion   DateTime            @default(now()) @db.DateTime(0)
+  fecha_expiracion    DateTime?           @db.DateTime(0)
+  adjuntos            adjuntos[]
+  ausencias_docente   ausencias_docente[]
+  licencia_curso      licencia_curso[]
+  notificaciones      notificaciones[]
+  publicacion_aula    publicacion_aula[]
+  actividades         actividades?        @relation(fields: [actividad_id], references: [id], onUpdate: Restrict, map: "fk_pub_act")
+  usuarios            usuarios            @relation(fields: [autor_usuario_id], references: [id], onUpdate: Restrict, map: "fk_pub_autor")
+  instituciones       instituciones?      @relation(fields: [institucion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_pub_inst")
+  publicaciones       publicaciones?      @relation("publicacionesTopublicaciones", fields: [padre_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_pub_padre")
+  other_publicaciones publicaciones[]     @relation("publicacionesTopublicaciones")
+
+  @@index([autor_usuario_id], map: "fk_pub_autor")
+  @@index([institucion_id], map: "fk_pub_inst")
+  @@index([padre_id], map: "fk_pub_padre")
+}
+
+model usuarios {
+  id                                               Int                        @id @default(autoincrement())
+  email                                            String                     @unique(map: "email") @db.VarChar(150)
+  password_hash                                    String                     @db.VarChar(255)
+  tipo_usuario                                     usuarios_tipo_usuario
+  fecha_registro                                   DateTime                   @default(now()) @db.DateTime(0)
+  activo                                           Boolean                    @default(true)
+  debe_cambiar_password                            Boolean                    @default(false)
+  adjuntos                                         adjuntos[]
+  dispositivos_push                                dispositivos_push[]
+  instituciones_instituciones_creada_porTousuarios instituciones[]            @relation("instituciones_creada_porTousuarios")
+  instituciones_instituciones_usuario_idTousuarios instituciones?             @relation("instituciones_usuario_idTousuarios")
+  licencias                                        licencias[]
+  notificaciones                                   notificaciones[]
+  preferencias_notificacion                        preferencias_notificacion?
+  profesores                                       profesores?
+  publicaciones                                    publicaciones[]
+  solicitudes_cursada                              solicitudes_cursada[]
+}
+
+model solicitudes_cursada {
+  id              Int                        @id @default(autoincrement())
+  cursada_id      Int
+  profesor_id     Int
+  origen          solicitudes_cursada_origen @default(docente)
+  tipo            solicitudes_cursada_tipo   @default(titular)
+  estado          solicitudes_cursada_estado @default(pendiente)
+  mensaje         String?                    @db.VarChar(255)
+  fecha_solicitud DateTime                   @default(now()) @db.DateTime(0)
+  fecha_respuesta DateTime?                  @db.DateTime(0)
+  respondida_por  Int?
+  cursadas        cursadas                   @relation(fields: [cursada_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_sol_cursada")
+  profesores      profesores                 @relation(fields: [profesor_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_sol_profesor")
+  usuarios        usuarios?                  @relation(fields: [respondida_por], references: [id], onUpdate: Restrict, map: "fk_sol_resp")
+
+  @@unique([cursada_id, profesor_id, tipo], map: "uq_solicitud_tipo")
+  @@index([profesor_id], map: "fk_sol_profesor")
+  @@index([respondida_por], map: "fk_sol_resp")
+}
+
+model licencias {
+  id                      Int                     @id @default(autoincrement())
+  profesor_id             Int
+  institucion_id          Int
+  fecha_desde             DateTime                @db.Date
+  fecha_hasta             DateTime                @db.Date
+  motivo                  licencias_motivo
+  detalle                 String?                 @db.VarChar(255)
+  justificacion           licencias_justificacion @default(pendiente)
+  observacion             String?                 @db.VarChar(255)
+  resuelta_por_usuario_id Int?
+  fecha_resolucion        DateTime?               @db.DateTime(0)
+  fecha_solicitud         DateTime                @default(now()) @db.DateTime(0)
+  licencia_curso          licencia_curso[]
+  instituciones           instituciones           @relation(fields: [institucion_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_lic_inst")
+  profesores              profesores              @relation(fields: [profesor_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_lic_prof")
+  usuarios                usuarios?               @relation(fields: [resuelta_por_usuario_id], references: [id], onUpdate: Restrict, map: "fk_lic_resolvio")
+
+  @@index([institucion_id, fecha_desde], map: "ix_lic_inst_desde")
+  @@index([profesor_id, fecha_desde], map: "ix_lic_prof_desde")
+  @@index([resuelta_por_usuario_id], map: "fk_lic_resolvio")
+}
+
+model licencia_curso {
+  id                   Int                       @id @default(autoincrement())
+  licencia_id          Int
+  cursada_id           Int
+  resolucion           licencia_curso_resolucion @default(pendiente)
+  suplente_profesor_id Int?
+  suplente_nombre      String?                   @db.VarChar(120)
+  automatica           Boolean                   @default(false)
+  publicacion_id       Int?
+  cursadas             cursadas                  @relation(fields: [cursada_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_lc_cursada")
+  licencias            licencias                 @relation(fields: [licencia_id], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "fk_lc_lic")
+  publicaciones        publicaciones?            @relation(fields: [publicacion_id], references: [id], onUpdate: Restrict, map: "fk_lc_pub")
+  profesores           profesores?               @relation(fields: [suplente_profesor_id], references: [id], onUpdate: Restrict, map: "fk_lc_suplente")
+
+  @@unique([licencia_id, cursada_id], map: "uq_licencia_curso")
+  @@index([cursada_id], map: "fk_lc_cursada")
+  @@index([publicacion_id], map: "fk_lc_pub")
+  @@index([suplente_profesor_id], map: "fk_lc_suplente")
+}
+
+enum eventos_ambito {
+  nacional
+  institucional
+  personal
+}
+
+enum situacion_revista {
+  titular
+  interino
+  suplente
+}
+
+enum publicaciones_tipo {
+  aviso
+  foro
+  comentario
+}
+
+enum actividades_tipo {
+  tema
+  examen
+  trabajo_practico
+}
+
+enum horarios_dia_semana {
+  lunes
+  martes
+  miercoles
+  jueves
+  viernes
+  sabado
+}
+
+enum notificaciones_tipo {
+  aviso
+  foro
+  examen
+  cambio_tema
+  sistema
+  recordatorio
+  solicitud
+  invitacion
+  ausencia
+  evaluacion
+  planificacion
+  tema
+  mural
+}
+
+enum notificaciones_importancia {
+  alta
+  normal
+}
+
+enum dispositivos_push_plataforma {
+  android
+  ios
+  web
+}
+
+enum usuarios_tipo_usuario {
+  superadmin
+  institucion
+  profesor
+}
+
+enum aulas_turno {
+  manana
+  tarde
+  noche
+}
+
+enum eventos_tipo {
+  feriado
+  acto
+  jornada
+  salida
+  turno_medico
+  licencia
+  evento
+  otro
+}
+
+enum asistencias_estado {
+  presente
+  ausente
+  tarde
+  justificado
+}
+
+enum instituciones_tipo {
+  publica
+  privada
+}
+
+enum instituciones_nivel {
+  primario
+  secundario
+  tecnico
+  superior
+  universitario
+}
+
+enum solicitudes_cursada_estado {
+  pendiente
+  aceptada
+  rechazada
+}
+
+enum instituciones_estado {
+  pendiente
+  aprobada
+  rechazada
+}
+
+enum solicitudes_cursada_origen {
+  docente
+  institucion
+}
+
+enum solicitudes_cursada_tipo {
+  titular
+  suplente
+}
+
+enum ausencias_docente_motivo {
+  enfermedad
+  turno_medico
+  tramite
+  capacitacion
+  paro
+  personal
+  otro
+}
+
+enum licencias_motivo {
+  enfermedad
+  turno_medico
+  tramite
+  capacitacion
+  paro
+  personal
+  maternidad
+  otro
+}
+
+enum licencias_justificacion {
+  pendiente
+  justificada
+  injustificada
+}
+
+enum licencia_curso_resolucion {
+  pendiente
+  suplente
+  suspendida
+}
